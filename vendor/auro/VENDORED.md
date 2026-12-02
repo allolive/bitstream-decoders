@@ -1,7 +1,11 @@
 # auro, vendored
 
 Source: https://github.com/harletty/harletty-bridge, directory `auro/`
-Baseline: commit 69a31ac010d18bb6a9dbdb1095f2f85e1e95ff9d, crate version 0.9.0
+Baseline: commit f3972a7cd19fbfc7ed615a27a9f64ff94e6fffbd (2026-11-30, main),
+crate version 0.9.0; first taken at 69a31ac010 (2026-11-13). Upstream did
+not change `auro/` (nor the root LICENSE) between the two: the Auro-3D PCM
+work of that period (#174, 0bc40c6 and 8e17cc4) is in the harletty
+command-line tool, not in this crate.
 Licence: Apache-2.0 (see LICENSE and NOTICE)
 
 A working copy of ours, as `vendor/dca` is: the baseline's `auro/` directory

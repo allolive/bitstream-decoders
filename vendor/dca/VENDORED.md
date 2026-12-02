@@ -1,8 +1,8 @@
 # dca, vendored
 
 Source: https://github.com/harletty/harletty-bridge, directory `dca/`
-Baseline: commit 69a31ac010d18bb6a9dbdb1095f2f85e1e95ff9d (2026-11-13), crate
-version 0.9.0
+Baseline: commit f3972a7cd19fbfc7ed615a27a9f64ff94e6fffbd (2026-11-30, main),
+crate version 0.9.0 (no release since); first taken at 69a31ac010 (2026-11-13)
 Licence: LGPL-2.1-or-later (see LICENSE and NOTICE; most of it is a Rust
 translation of FFmpeg's DCA decoder, from libavcodec of FFmpeg 8.0, as NOTICE
 lists file by file)
@@ -30,7 +30,8 @@ Changed:
 - `src/dcadec/buffers.rs`: buffer pools bounded and shrunk after a layout
   change; one byte per transition mode; a test compile fix.
 - `src/dcadec/core.rs`: a dual-mono frame puts its two channels on L and R;
-  the dynamic-range byte is stepped over when DYNF is set; bounded buffers.
+  the dynamic-range byte is stepped over when DYNF is set; bounded buffers;
+  the XCH unit tests read the tone fixture from `tests/fixtures`.
 - `src/dcadec/mod.rs`: the two NEON modules declared (aarch64).
 - `src/dcadec/synth.rs`: dispatch to the NEON QMF synthesis and LFE FIR; a
   frame failing after its core keeps the filter bank's size; a 128x
@@ -80,6 +81,28 @@ Added:
   root LICENSE).
 - `VENDORED.md`: this file.
 
+## Upstream changes taken
+
+From 69a31ac to f3972a7, upstream changed `dca/` in four commits (#177),
+all taken:
+
+- 559ada4 "dca: decode the XCH rear centre as the lossless residual base"
+  (fixes upstream issue #166): a 6.1 lossless stream whose core is 5.1
+  carries the rear centre as an XCH channel in the core frame, and its
+  lossless channel set codes that channel as a residual over the core's.
+  The core decoder did not decode XCH, so every frame of such a stream
+  failed with "residual references missing core channel". The core decoder
+  now finds the XCH sync (backward word search with ffmpeg's size and mode
+  checks) and decodes the channel as the rear centre; `HdDecoder` decodes
+  it after the core on the lossless route. Lossy and core-only routes, and
+  a frame whose header names no XCH, are unchanged.
+- 16c774c, 19b7c0d, a20f8a9: `tests/xch_lossless.rs`, a corpus test against
+  ffmpeg (skipped without HARLETTY_DTS_XCH_CORPUS/REFERENCE), made to fail
+  on partial or unmatched input, then formatted.
+
+None of our changes above was covered by these, so all are kept. LICENSE and
+NOTICE are unchanged upstream.
+
 ## Taking later upstream changes
 
 Keep a mirror of upstream (`git clone --mirror`), so a deleted or rewritten
@@ -89,7 +112,7 @@ With `M` the mirror and `P` a scratch patch file:
 
     git -C $M remote update
     git fetch $M <new commit>    # the baseline's and the new blobs, local objects only
-    git -C $M diff 69a31ac <new commit> --relative=dca \
+    git -C $M diff f3972a7 <new commit> --relative=dca \
         -- dca ':!dca/examples' ':!dca/fuzz' > $P
     git apply --3way --directory=vendor/dca $P
 
@@ -98,5 +121,5 @@ repository. Conflict markers show where upstream touched a file of the list
 above; resolve them, commit, move the baseline named above to the new commit,
 and update the list.
 
-Upstream fixes the baseline lacks, taken from its history after 69a31ac, are
+Upstream fixes the baseline lacks, taken from its history after f3972a7, are
 worth checking at each update.
