@@ -16,6 +16,7 @@ pub mod eac3;
 pub mod iec;
 pub mod label;
 pub mod log;
+pub mod mat;
 pub mod meta;
 pub mod panics;
 pub mod pcm;

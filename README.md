@@ -42,10 +42,19 @@ must not block. Then:
 - `bd_thd_*`: push TrueHD bytes, step unit by unit with `bd_thd_next`, read the unit with
   `bd_thd_output`.
 - `bd_sniffer_*`, `bd_iec_*`: IEC 61937 sniffing and burst headers.
+- `bd_mat_*`: TrueHD in MAT frames as Kodi passes it through: the access units unwrapped
+  with their place on the MAT timeline, a model of where Kodi's packer places units, and a
+  tracker that tells a player (a table of its functions) what to do to its timeline before
+  each unit: silence for lost units, seamless branches, the FIFO delay, where a unit's sound
+  starts.
 
 A panic inside the library never unwinds into the caller: it comes back as `BD_PANIC` (or
 a null handle, or a failed unit), and `bd_panics` counts them. A handle is used by one
 thread at a time. `bd_abi_version()` must equal `BD_ABI_VERSION`.
+
+ABI versions: 1, the first; 2 adds the `bd_mat_*` functions and types (nothing of
+version 1 changed, but a program built against version 2 needs them, so an older library
+fails its check rather than lacking them).
 
 ## Build
 

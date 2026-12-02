@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define BD_ABI_VERSION 1u
+#define BD_ABI_VERSION 2u
 
 #define BD_OK 0
 #define BD_PANIC (-1)
@@ -310,6 +310,75 @@ ssize_t bd_sniffer_push(bd_sniffer *h, const uint8_t *p, size_t n, uint8_t *mark
 int32_t bd_sniffer_state(const bd_sniffer *h, bd_sniffed *out);
 size_t bd_sniffer_take_pause_frames(bd_sniffer *h);
 int32_t bd_sniffer_completed_since(const bd_sniffer *h, uint64_t from, uint64_t *start, uint64_t *end);
+
+/* --- TrueHD over MAT (IEC 61937 type 22, as Kodi passes it through) ---------------------- */
+
+typedef struct bd_mat bd_mat;
+typedef struct bd_mat_tracker bd_mat_tracker;
+typedef struct bd_mat_placement bd_mat_placement;
+
+typedef struct bd_mat_unit {
+    const uint8_t *bytes; /* borrowed until the next call on the handle */
+    size_t len;
+    uint64_t position;    /* its first byte on the MAT body timeline */
+    uint8_t resynced;     /* units were lost before it */
+} bd_mat_unit;
+
+typedef struct bd_mat_stats {
+    uint64_t frames, bad_frames, undecodable, losses;
+} bd_mat_stats;
+
+/* the player's side of a tracker, called in the order the player must act; NULL: not called
+ * (mark: place 0). decode: when *has_first is 0, for a unit the decoder produced and the host
+ * plays (as sound, or silence awaiting object metadata or for a channel count it cannot
+ * play), the host sets *first_place and *has_first = 1 (the first sound, offset carrier words
+ * before its burst); never for a duplicate, a failed unit or a decode ending in silence(1).
+ * reset (after restart, on a capture gap): selection, renderer, history, resampler, metadata
+ * wait, in that order */
+typedef struct bd_mat_host {
+    void *ctx;
+    void (*silence)(void *ctx, uint64_t units);
+    void (*quiet)(void *ctx, double frames);
+    void (*restart)(void *ctx);
+    void (*seek)(void *ctx);
+    void (*cut_only)(void *ctx);
+    void (*drop_carried)(void *ctx, double since);
+    double (*mark)(void *ctx);
+    void (*decode)(void *ctx, const uint8_t *unit, size_t len, double offset, uint8_t *has_first, double *first_place);
+    void (*reset)(void *ctx);
+} bd_mat_host;
+
+bd_mat *bd_mat_open(void);
+void bd_mat_close(bd_mat *h);
+/* whole S16_LE words: an odd byte at the end is let go */
+int32_t bd_mat_push(bd_mat *h, const uint8_t *p, size_t n);
+/* 1 a unit in out, 0 none until more is pushed */
+int32_t bd_mat_next_unit(bd_mat *h, bd_mat_unit *out);
+int32_t bd_mat_reset(bd_mat *h);
+int32_t bd_mat_counts(const bd_mat *h, bd_mat_stats *out);
+/* 1: the major sync's output timing and samples per unit; 0 none */
+int32_t bd_mat_output_timing(const uint8_t *u, size_t n, uint16_t *o, uint16_t *samples);
+uint64_t bd_mat_delay_frames(uint16_t o, uint16_t n, uint16_t t, uint32_t fs);
+uint64_t bd_mat_to_buffer(uint64_t p);
+uint64_t bd_mat_footprint(uint64_t p, size_t len);
+int32_t bd_mat_set_input_timing(uint8_t *u, size_t n, uint16_t t);
+int32_t bd_mat_zero_fifo(uint8_t *const *units, const size_t *lens, size_t count);
+/* Kodi's packer model in the caller's memory (nothing allocated; nothing to close) */
+size_t bd_mat_placement_size(void);
+size_t bd_mat_placement_align(void);
+int32_t bd_mat_placement_init(bd_mat_placement *mem);
+int32_t bd_mat_place(bd_mat_placement *h, const uint8_t *u, size_t n, uint64_t *pos);
+/* host is copied; its ctx must outlive the tracker */
+bd_mat_tracker *bd_mat_tracker_open(const bd_mat_host *host);
+void bd_mat_tracker_close(bd_mat_tracker *h);
+int32_t bd_mat_tracker_push(bd_mat_tracker *h, const uint8_t *p, size_t n);
+/* 1 pause, 2 stop, 3 reset (a gap in the capture) */
+int32_t bd_mat_tracker_event(bd_mat_tracker *h, uint32_t what);
+int32_t bd_mat_tracker_take_reference(bd_mat_tracker *h, double *place);
+int32_t bd_mat_tracker_take_first(bd_mat_tracker *h, double *place, double *offset);
+/* 1: frames (48 kHz) known; rate always filled */
+int32_t bd_mat_tracker_fifo(const bd_mat_tracker *h, uint64_t *frames, uint32_t *rate);
+int32_t bd_mat_tracker_counts(const bd_mat_tracker *h, bd_mat_stats *out);
 
 #ifdef __cplusplus
 }

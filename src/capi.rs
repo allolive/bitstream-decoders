@@ -25,7 +25,7 @@ use crate::{dts, eac3, label, thd};
 use std::ffi::c_void;
 
 /// Bumped on any change to a type or function here.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const BD_OK: i32 = 0;
 pub const BD_PANIC: i32 = -1;
@@ -1146,4 +1146,495 @@ pub unsafe extern "C" fn bd_sniffer_completed_since(h: *const crate::iec::Sniffe
         }
         None => 0,
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// TrueHD over MAT (`mat`)
+
+/// A MAT unwrapper (`mat::Unwrapper`).
+pub struct BdMat {
+    u: crate::mat::Unwrapper,
+}
+
+/// A unit (`mat::Unit`): its bytes are borrowed from the handle until the next call on it.
+#[repr(C)]
+pub struct BdMatUnit {
+    pub bytes: *const u8,
+    pub len: usize,
+    pub position: u64,
+    pub resynced: u8,
+}
+
+/// `mat::Counts`.
+#[repr(C)]
+#[derive(Default)]
+pub struct BdMatCounts {
+    pub frames: u64,
+    pub bad_frames: u64,
+    pub undecodable: u64,
+    pub losses: u64,
+}
+
+impl From<crate::mat::Counts> for BdMatCounts {
+    fn from(c: crate::mat::Counts) -> Self {
+        Self { frames: c.frames, bad_frames: c.bad_frames, undecodable: c.undecodable, losses: c.losses }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bd_mat_open() -> *mut BdMat {
+    guard(std::ptr::null_mut(), || Box::into_raw(Box::new(BdMat { u: crate::mat::Unwrapper::new() })))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_close(h: *mut BdMat) {
+    if !h.is_null() {
+        guard((), || drop(unsafe { Box::from_raw(h) }));
+    }
+}
+
+/// Captured S16_LE bytes of the carrier: whole words (an odd byte at the end is let go).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_push(h: *mut BdMat, p: *const u8, n: usize) -> i32 {
+    let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
+    let b = unsafe { bytes(p, n) };
+    guard(BD_PANIC, || {
+        h.u.push(b);
+        BD_OK
+    })
+}
+
+/// The next unit: 1 and `out` filled, 0 none until more is pushed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_next_unit(h: *mut BdMat, out: *mut BdMatUnit) -> i32 {
+    let (Some(h), Some(out)) = (unsafe { h.as_mut() }, unsafe { out.as_mut() }) else { return BD_INVALID };
+    guard(BD_PANIC, || match h.u.next_unit() {
+        Some(u) => {
+            *out = BdMatUnit { bytes: u.bytes.as_ptr(), len: u.bytes.len(), position: u.position, resynced: u.resynced as u8 };
+            1
+        }
+        None => 0,
+    })
+}
+
+/// A gap in the capture: the words and body held go (a loss); the timeline goes on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_reset(h: *mut BdMat) -> i32 {
+    let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
+    guard(BD_PANIC, || {
+        h.u.reset();
+        BD_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_counts(h: *const BdMat, out: *mut BdMatCounts) -> i32 {
+    let (Some(h), Some(out)) = (unsafe { h.as_ref() }, unsafe { out.as_mut() }) else { return BD_INVALID };
+    *out = h.u.counts().into();
+    BD_OK
+}
+
+/// A major sync unit's output timing and samples per unit: 1 and both filled, or 0 (none).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_output_timing(u: *const u8, n: usize, o: *mut u16, samples: *mut u16) -> i32 {
+    let u = unsafe { bytes(u, n) };
+    guard(BD_PANIC, || match crate::mat::timing::output_timing(u) {
+        Some((ot, m)) => {
+            unsafe {
+                if let Some(v) = o.as_mut() {
+                    *v = ot;
+                }
+                if let Some(v) = samples.as_mut() {
+                    *v = m;
+                }
+            }
+            1
+        }
+        None => 0,
+    })
+}
+
+/// The FIFO delay of output timing `o`, `n` samples per unit and input timing `t` at rate
+/// `fs`, bounded by TrueHD's 75 ms, in 48 kHz frames rounded up.
+#[unsafe(no_mangle)]
+pub extern "C" fn bd_mat_delay_frames(o: u16, n: u16, t: u16, fs: u32) -> u64 {
+    crate::mat::timing::delay_frames(o, n, t, fs)
+}
+
+/// Where body position `p` lies in Kodi's frame buffers.
+#[unsafe(no_mangle)]
+pub extern "C" fn bd_mat_to_buffer(p: u64) -> u64 {
+    guard(0, || crate::mat::timing::to_buffer(p))
+}
+
+/// The buffer bytes a unit at body position `p` of `len` bytes took.
+#[unsafe(no_mangle)]
+pub extern "C" fn bd_mat_footprint(p: u64, len: usize) -> u64 {
+    guard(0, || crate::mat::timing::footprint(p, len))
+}
+
+/// Unit `u` (`n` bytes) given input timing `t`, its check nibble kept right.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_set_input_timing(u: *mut u8, n: usize, t: u16) -> i32 {
+    if u.is_null() {
+        return BD_INVALID;
+    }
+    let u = unsafe { std::slice::from_raw_parts_mut(u, n) };
+    guard(BD_PANIC, || {
+        crate::mat::timing::set_input_timing(u, t);
+        BD_OK
+    })
+}
+
+/// `count` units (`units[k]`, `lens[k]` bytes) with their FIFO delay set to 0, in place.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_zero_fifo(units: *const *mut u8, lens: *const usize, count: usize) -> i32 {
+    if count > 0 && (units.is_null() || lens.is_null()) {
+        return BD_INVALID;
+    }
+    guard(BD_PANIC, || {
+        let mut all: Vec<&mut [u8]> = Vec::with_capacity(count);
+        for k in 0..count {
+            let (p, n) = unsafe { (*units.add(k), *lens.add(k)) };
+            if !p.is_null() {
+                all.push(unsafe { std::slice::from_raw_parts_mut(p, n) });
+            }
+        }
+        crate::mat::timing::zero_fifo(&mut all);
+        BD_OK
+    })
+}
+
+/// The room Kodi's packer model (`mat::Placement`) takes, and its alignment: it lives in the
+/// caller's memory, holds nothing to free, and may be copied whole.
+#[unsafe(no_mangle)]
+pub extern "C" fn bd_mat_placement_size() -> usize {
+    std::mem::size_of::<crate::mat::Placement>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bd_mat_placement_align() -> usize {
+    std::mem::align_of::<crate::mat::Placement>()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_placement_init(mem: *mut crate::mat::Placement) -> i32 {
+    if mem.is_null() || !(mem as usize).is_multiple_of(std::mem::align_of::<crate::mat::Placement>()) {
+        return BD_INVALID;
+    }
+    guard(BD_PANIC, || {
+        unsafe { mem.write(crate::mat::Placement::new()) };
+        BD_OK
+    })
+}
+
+/// Places the next unit: 1 and its body position in `pos`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_place(h: *mut crate::mat::Placement, u: *const u8, n: usize, pos: *mut u64) -> i32 {
+    let (Some(h), Some(pos)) = (unsafe { h.as_mut() }, unsafe { pos.as_mut() }) else { return BD_INVALID };
+    let u = unsafe { bytes(u, n) };
+    guard(BD_PANIC, || {
+        *pos = h.place(u);
+        1
+    })
+}
+
+/// A player's side of the tracker (`mat::Host`): every function is called in the order the
+/// player must act; places are the player's own, as reals. A null function is not called
+/// (`mark`: place 0).
+#[repr(C)]
+pub struct BdMatHost {
+    pub ctx: *mut c_void,
+    pub silence: Option<unsafe extern "C" fn(ctx: *mut c_void, units: u64)>,
+    pub quiet: Option<unsafe extern "C" fn(ctx: *mut c_void, frames: f64)>,
+    pub restart: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub seek: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub cut_only: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub drop_carried: Option<unsafe extern "C" fn(ctx: *mut c_void, since: f64)>,
+    pub mark: Option<unsafe extern "C" fn(ctx: *mut c_void) -> f64>,
+    /// `has_first` 0: for a unit the decoder produced and the host plays (as sound, or as
+    /// silence awaiting object metadata or for a channel count it cannot play), the host sets
+    /// `*first_place` and `*has_first` to 1 (the first sound is then at that place, `offset`
+    /// words before the burst); never for a duplicate, a failed unit or a decode that ends in
+    /// `silence(1)`.
+    pub decode: Option<unsafe extern "C" fn(ctx: *mut c_void, unit: *const u8, len: usize, offset: f64, has_first: *mut u8, first_place: *mut f64)>,
+    pub reset: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+struct CHost<'a>(&'a BdMatHost);
+
+impl crate::mat::Host for CHost<'_> {
+    type Place = f64;
+    fn silence(&mut self, units: u64) {
+        if let Some(f) = self.0.silence {
+            unsafe { f(self.0.ctx, units) }
+        }
+    }
+    fn quiet(&mut self, frames: f64) {
+        if let Some(f) = self.0.quiet {
+            unsafe { f(self.0.ctx, frames) }
+        }
+    }
+    fn restart(&mut self) {
+        if let Some(f) = self.0.restart {
+            unsafe { f(self.0.ctx) }
+        }
+    }
+    fn seek(&mut self) {
+        if let Some(f) = self.0.seek {
+            unsafe { f(self.0.ctx) }
+        }
+    }
+    fn cut_only(&mut self) {
+        if let Some(f) = self.0.cut_only {
+            unsafe { f(self.0.ctx) }
+        }
+    }
+    fn drop_carried(&mut self, since: f64) {
+        if let Some(f) = self.0.drop_carried {
+            unsafe { f(self.0.ctx, since) }
+        }
+    }
+    fn mark(&mut self) -> f64 {
+        self.0.mark.map_or(0.0, |f| unsafe { f(self.0.ctx) })
+    }
+    fn decode(&mut self, unit: &[u8], offset: f64, first: &mut Option<(f64, f64)>) {
+        let Some(f) = self.0.decode else { return };
+        let mut has = first.is_some() as u8;
+        let mut place = first.map_or(0.0, |x| x.0);
+        unsafe { f(self.0.ctx, unit.as_ptr(), unit.len(), offset, &mut has, &mut place) };
+        if first.is_none() && has != 0 {
+            *first = Some((place, offset));
+        }
+    }
+    fn reset(&mut self) {
+        if let Some(f) = self.0.reset {
+            unsafe { f(self.0.ctx) }
+        }
+    }
+}
+
+/// A MAT timeline tracker (`mat::Tracker`) and the player it drives.
+pub struct BdMatTracker {
+    t: crate::mat::Tracker<f64>,
+    host: BdMatHost,
+}
+
+// the host's context is used only from the thread that owns the tracker
+unsafe impl Send for BdMatTracker {}
+
+/// A tracker driving `host` (copied; its context must outlive the tracker).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_open(host: *const BdMatHost) -> *mut BdMatTracker {
+    let Some(host) = (unsafe { host.as_ref() }) else { return std::ptr::null_mut() };
+    let host = BdMatHost { ..*host };
+    guard(std::ptr::null_mut(), || Box::into_raw(Box::new(BdMatTracker { t: crate::mat::Tracker::new(), host })))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_close(h: *mut BdMatTracker) {
+    if !h.is_null() {
+        guard((), || drop(unsafe { Box::from_raw(h) }));
+    }
+}
+
+/// Captured S16_LE bytes (whole words; an odd byte at the end is let go): every unit they
+/// complete goes through the host's functions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_push(h: *mut BdMatTracker, p: *const u8, n: usize) -> i32 {
+    let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
+    let b = unsafe { bytes(p, n) };
+    guard(BD_PANIC, || {
+        h.t.push(b, &mut CHost(&h.host));
+        BD_OK
+    })
+}
+
+/// 1 pause, 2 stop, 3 reset (a gap in the capture: the unwrapper reset, then the host's
+/// `restart`, then its `reset`: selection, renderer, history, resampler, metadata wait).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_event(h: *mut BdMatTracker, what: u32) -> i32 {
+    let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
+    guard(BD_PANIC, || {
+        match what {
+            1 => h.t.pause(),
+            2 => h.t.stop(),
+            3 => h.t.reset(&mut CHost(&h.host)),
+            _ => return BD_INVALID,
+        }
+        BD_OK
+    })
+}
+
+/// The place the timeline was referenced at, taken: 1 and `place`, or 0 (none).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_take_reference(h: *mut BdMatTracker, place: *mut f64) -> i32 {
+    let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
+    match h.t.take_reference() {
+        Some(p) => {
+            if let Some(v) = unsafe { place.as_mut() } {
+                *v = p;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// The first sound's place and offset (carrier words), taken: 1 and both, or 0 (none).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_take_first(h: *mut BdMatTracker, place: *mut f64, offset: *mut f64) -> i32 {
+    let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
+    match h.t.take_first() {
+        Some((p, o)) => {
+            unsafe {
+                if let Some(v) = place.as_mut() {
+                    *v = p;
+                }
+                if let Some(v) = offset.as_mut() {
+                    *v = o;
+                }
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// The FIFO delay the stream declares (48 kHz frames) and the rate it was read at: 1 and
+/// both, or 0 (not known yet; `rate` still filled).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_fifo(h: *const BdMatTracker, frames: *mut u64, rate: *mut u32) -> i32 {
+    let Some(h) = (unsafe { h.as_ref() }) else { return BD_INVALID };
+    unsafe {
+        if let Some(v) = rate.as_mut() {
+            *v = h.t.fifo_rate();
+        }
+        match h.t.fifo_frames() {
+            Some(f) => {
+                if let Some(v) = frames.as_mut() {
+                    *v = f;
+                }
+                1
+            }
+            None => 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_mat_tracker_counts(h: *const BdMatTracker, out: *mut BdMatCounts) -> i32 {
+    let (Some(h), Some(out)) = (unsafe { h.as_ref() }, unsafe { out.as_mut() }) else { return BD_INVALID };
+    *out = h.t.counts().into();
+    BD_OK
+}
+
+#[cfg(test)]
+mod mat_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Seen {
+        decoded: usize,
+        silence: u64,
+        marks: usize,
+    }
+
+    unsafe extern "C" fn decode(ctx: *mut c_void, _: *const u8, _: usize, _: f64, has: *mut u8, place: *mut f64) {
+        let s = unsafe { &mut *(ctx as *mut Seen) };
+        s.decoded += 1;
+        unsafe {
+            if *has == 0 {
+                *has = 1;
+                *place = 1234.5;
+            }
+        }
+    }
+    unsafe extern "C" fn silence(ctx: *mut c_void, k: u64) {
+        unsafe { (*(ctx as *mut Seen)).silence += k };
+    }
+    unsafe extern "C" fn mark(ctx: *mut c_void) -> f64 {
+        let s = unsafe { &mut *(ctx as *mut Seen) };
+        s.marks += 1;
+        s.marks as f64
+    }
+
+    #[test]
+    fn a_tracker_through_the_c_abi_decodes_every_unit() {
+        let units = crate::mat::testing::units(&crate::mat::testing::fixture("fba_2ch.mlp"));
+        let cap = crate::mat::testing::placed(&units, &crate::mat::packer::place_all(&units), true);
+        let mut seen = Seen::default();
+        let host = BdMatHost {
+            ctx: &mut seen as *mut Seen as *mut c_void,
+            silence: Some(silence),
+            quiet: None,
+            restart: None,
+            seek: None,
+            cut_only: None,
+            drop_carried: None,
+            mark: Some(mark),
+            decode: Some(decode),
+            reset: None,
+        };
+        unsafe {
+            let h = bd_mat_tracker_open(&host);
+            assert!(!h.is_null());
+            for c in cap.chunks(30720) {
+                assert_eq!(bd_mat_tracker_push(h, c.as_ptr(), c.len()), BD_OK);
+            }
+            let (mut place, mut offset) = (0.0, 1.0);
+            assert_eq!(bd_mat_tracker_take_first(h, &mut place, &mut offset), 1);
+            assert_eq!(place, 1234.5);
+            assert_eq!(bd_mat_tracker_take_reference(h, &mut place), 1);
+            assert_eq!(place, 1.0, "the reference is the first mark");
+            let (mut frames, mut rate) = (0, 0);
+            assert_eq!(bd_mat_tracker_fifo(h, &mut frames, &mut rate), 1);
+            assert_eq!(rate, 48000);
+            let mut c = BdMatCounts::default();
+            assert_eq!(bd_mat_tracker_counts(h, &mut c), BD_OK);
+            assert_eq!(c.frames, cap.len() as u64 / 61440);
+            assert_eq!(bd_mat_tracker_event(h, 9), BD_INVALID);
+            bd_mat_tracker_close(h);
+        }
+        assert_eq!(seen.decoded, units.len());
+        assert_eq!(seen.silence, 0);
+    }
+
+    #[test]
+    fn an_unwrapper_and_a_placement_through_the_c_abi() {
+        let units = crate::mat::testing::units(&crate::mat::testing::fixture("fba_176k.mlp"));
+        let mut mem = std::mem::MaybeUninit::<crate::mat::Placement>::uninit();
+        assert_eq!(bd_mat_placement_size(), std::mem::size_of_val(&mem));
+        let pos: Vec<u64> = unsafe {
+            assert_eq!(bd_mat_placement_init(mem.as_mut_ptr()), BD_OK);
+            units
+                .iter()
+                .map(|u| {
+                    let mut p = 0;
+                    assert_eq!(bd_mat_place(mem.as_mut_ptr(), u.as_ptr(), u.len(), &mut p), 1);
+                    p
+                })
+                .collect()
+        };
+        assert_eq!(pos, crate::mat::packer::place_all(&units));
+        let cap = crate::mat::testing::placed(&units, &pos, true);
+        unsafe {
+            let h = bd_mat_open();
+            let mut n = 0;
+            let mut u = BdMatUnit { bytes: std::ptr::null(), len: 0, position: 0, resynced: 0 };
+            for c in cap.chunks(61440) {
+                bd_mat_push(h, c.as_ptr(), c.len());
+                while bd_mat_next_unit(h, &mut u) == 1 {
+                    assert_eq!(std::slice::from_raw_parts(u.bytes, u.len), &units[n][..]);
+                    assert_eq!(u.position, pos[n]);
+                    n += 1;
+                }
+            }
+            assert_eq!(n, units.len());
+            let (mut o, mut m) = (0, 0);
+            assert_eq!(bd_mat_output_timing(units[0].as_ptr(), units[0].len(), &mut o, &mut m), 1);
+            assert_eq!((o, m), (20480, 160));
+            bd_mat_close(h);
+        }
+    }
 }
