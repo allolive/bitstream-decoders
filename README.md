@@ -51,9 +51,9 @@ thread at a time. `bd_abi_version()` must equal `BD_ABI_VERSION`.
 
 ```sh
 # FFmpeg's E-AC-3 decoder, LGPL-only, static (the release in ffmpeg/PIN)
-curl -LO https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
-sh ffmpeg/build.sh --source ffmpeg-9.0.2.tar.xz \
-   --sha256 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e --prefix "$PWD/ffmpeg-out"
+curl -LO https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz
+sh ffmpeg/build.sh --source ffmpeg-9.0.3.tar.xz \
+   --sha256 ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da --prefix "$PWD/ffmpeg-out"
 
 # the shared library
 BD_FFMPEG_PREFIX="$PWD/ffmpeg-out" cargo rustc --release --lib --features capi --crate-type cdylib
