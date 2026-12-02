@@ -50,6 +50,16 @@ jobs:
           cargo test --release --manifest-path vendor/dca/Cargo.toml
           cargo test --release --manifest-path vendor/auro/Cargo.toml
 
+  series:
+    # vendor/<crate> is its upstream baseline (VENDORED.md) with vendor/<crate>/patches applied
+    # at --fuzz=0, exactly: what scripts/vendor-update.sh re-applies to a new upstream
+    name: vendored series
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: each vendored crate from its upstream and our series
+        run: scripts/vendor-series.sh check
+
   aarch64:
     name: build and test (aarch64, under qemu)
     runs-on: ubuntu-24.04

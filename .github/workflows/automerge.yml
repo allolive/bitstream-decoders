@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# An upstream update merges itself only when the downstream decode golden found it
+# bit-identical: the label bit-identical, put on by the owner's token (the golden job's), on a
+# pull request upstream.yml opened from a branch update/* of this repository. Auto-merge
+# (squash) then waits for every required check, `golden` among them (docs/upstream-updates.md).
+# A push to the branch after that takes the label and the auto-merge off: the golden has to
+# see the new head.
+#
+# pull_request_target runs this file as it is on main and never checks out the pull request.
+name: auto-merge
+
+on:
+  pull_request_target:
+    types: [labeled, synchronize]
+
+permissions: {}
+
+jobs:
+  enable:
+    name: auto-merge when bit-identical
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'bit-identical' &&
+      github.event.sender.login == github.repository_owner &&
+      startsWith(github.event.pull_request.head.ref, 'update/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD"
+
+  stale:
+    name: a new head is not the one found bit-identical
+    if: >-
+      github.event.action == 'synchronize' &&
+      contains(github.event.pull_request.labels.*.name, 'bit-identical')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label bit-identical
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --disable-auto || true

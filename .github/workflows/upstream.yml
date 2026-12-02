@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# Newer upstreams, found and taken without judgement (docs/upstream-updates.md):
+#
+# - detect: scripts/upstream-check.sh opens one issue per newer upstream version (truehd and
+#   oamd on crates.io, harletty-bridge's dca/ and auro/, FFmpeg's releases).
+# - update: for each such issue still open, not labelled needs-agent and with no branch yet,
+#   scripts/vendor-update.sh takes the version into update/<crate>-<ver> (our series re-applied
+#   at --fuzz=0); the build and the tests run; then the branch is pushed and a pull request
+#   opened, or the issue gets the failure and the label needs-agent.
+#
+# A pull request opened with this workflow's token starts no workflow by itself, so CI is
+# dispatched on the branch: its checks land on the head commit the pull request shows.
+# Merging is not done here: automerge.yml, once the private decode golden has labelled the
+# pull request bit-identical and every required check (golden among them) has passed.
+name: upstream
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detect:
+    name: newer upstreams
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      todo: ${{ steps.check.outputs.todo }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: check
+        name: an issue per newer upstream version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/upstream-check.sh --open --todo "$RUNNER_TEMP/todo.json"
+          echo "todo=$(jq -c . "$RUNNER_TEMP/todo.json")" >> "$GITHUB_OUTPUT"
+
+  update:
+    name: update ${{ matrix.crate }} ${{ matrix.label }}
+    needs: detect
+    if: needs.detect.outputs.todo != '' && needs.detect.outputs.todo != '[]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.todo) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CRATE: ${{ matrix.crate }}
+      VERSION: ${{ matrix.version }}
+      LABEL: ${{ matrix.label }}
+      ISSUE: ${{ matrix.issue }}
+      BRANCH: update/${{ matrix.crate }}-${{ matrix.label }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: the update, scripted
+        id: take
+        run: |
+          echo "REPORT=$RUNNER_TEMP/report.md" >> "$GITHUB_ENV"
+          echo "TESTLOG=$RUNNER_TEMP/tests.log" >> "$GITHUB_ENV"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rc=0
+          UPDATE_REPORT="$RUNNER_TEMP/report.md" scripts/vendor-update.sh "$CRATE" "$VERSION" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          case $rc in
+            0|3) ;;
+            *) exit 1 ;;
+          esac
+      - name: FFmpeg's E-AC-3 decoder, LGPL-only
+        if: steps.take.outputs.rc == '0'
+        run: |
+          sudo apt-get update && sudo apt-get install -y nasm
+          url=$(sed -n 's/^url=//p' ffmpeg/PIN); sha=$(sed -n 's/^sha256=//p' ffmpeg/PIN)
+          curl -fsSL -o ffmpeg.tar.xz "$url"
+          sh ffmpeg/build.sh --source ffmpeg.tar.xz --sha256 "$sha" --prefix "$PWD/ffmpeg-out" --jobs 4
+          grep -q 'License: LGPL version 2.1 or later' ffmpeg-out/configure.out
+      - name: the build and the tests
+        if: steps.take.outputs.rc == '0'
+        run: |
+          set -o pipefail
+          {
+            scripts/vendor-series.sh check
+            BD_FFMPEG_PREFIX=$PWD/ffmpeg-out cargo test --release --features capi,tools
+            cargo test --release --no-default-features --features capi
+            cargo test --release --manifest-path vendor/dca/Cargo.toml
+            cargo test --release --manifest-path vendor/auro/Cargo.toml
+          } 2>&1 | tee "$TESTLOG"
+      - name: the pull request
+        if: steps.take.outputs.rc == '0'
+        run: |
+          git push origin "HEAD:refs/heads/$BRANCH"
+          {
+            echo "Closes #$ISSUE."
+            echo
+            echo "Taken by \`scripts/vendor-update.sh $CRATE $VERSION\` ([run]($RUN_URL)): the upstream"
+            echo "import with our series re-applied at \`--fuzz=0\`, then the build and the tests."
+            echo "No person or agent has changed anything in it."
+            echo
+            cat "$REPORT"
+            echo
+            echo "### Merge"
+            echo
+            echo "Waiting for the \`golden\` check (the downstream decode golden, x86_64 and aarch64)."
+            echo "When every case is bit-identical it labels this pull request \`bit-identical\` and"
+            echo "it merges itself (squash) once all the required checks pass. Otherwise it says which"
+            echo "cases changed, and a person decides."
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --base main --head "$BRANCH" --title "Update $CRATE to $LABEL" \
+            --label upstream-update --body-file "$RUNNER_TEMP/body.md"
+          # a pull request this token opened starts no workflow: run CI on the branch
+          gh workflow run ci.yml --ref "$BRANCH"
+      - name: the issue, when we are already there
+        if: steps.take.outputs.rc == '3'
+        run: gh issue close "$ISSUE" --comment "Already at $CRATE $VERSION on main."
+      - name: the issue, on a failure
+        if: failure()
+        run: |
+          {
+            echo "The scripted update to $CRATE $VERSION failed ([run]($RUN_URL)); labelled \`needs-agent\`."
+            echo
+            if [ -s "$REPORT" ]; then cat "$REPORT"; echo; fi
+            if [ -s "$TESTLOG" ]; then
+              echo "<details><summary>The end of the build and test log</summary>"
+              echo
+              echo '```'
+              tail -n 80 "$TESTLOG"
+              echo '```'
+              echo "</details>"
+            fi
+          } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/comment.md"
+          gh issue edit "$ISSUE" --add-label needs-agent
