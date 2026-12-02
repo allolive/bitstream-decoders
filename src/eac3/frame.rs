@@ -3,8 +3,9 @@
 //! which is what tells a JOC stream from a plain one (TS 103 420 8.3), and the
 //! grouping of an independent substream with its dependents into one program
 //! frame, the unit both the core decoder and JOC work on. An AC-3 syncframe
-//! (bsid up to 10, TS 102 366 clause 4) is a program frame of its own, with no
-//! JOC; its length comes from `frmsizecod`.
+//! (bsid up to 10, TS 102 366 clause 4; its length from `frmsizecod`) is
+//! independent substream 0 (E.1.3.1.2): alone a program frame without JOC,
+//! with the E-AC-3 dependent substreams after it one like any other.
 
 use super::bits::{Bits, Result};
 

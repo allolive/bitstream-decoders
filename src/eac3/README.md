@@ -10,7 +10,7 @@ libavcodec (feature `eac3-ffmpeg`), with dynamic range compression off.
 | file | what |
 |---|---|
 | `spdif.rs` | IEC 61937 type 21 bursts (2 ch at 4x rate, or 8 ch) to syncframes |
-| `frame.rs` | bsi up to `addbsi` (`flag_ec3_extension_type_a`); independent + dependent substreams grouped into program frames |
+| `frame.rs` | bsi up to `addbsi` (`flag_ec3_extension_type_a`); independent + dependent substreams grouped into program frames (an AC-3 syncframe is independent substream 0 of the E-AC-3 dependents after it, TS 102 366 E.1.3.1.2) |
 | `emdf.rs` | EMDF containers found by sync word at any bit (they sit in skip fields), validated by parsing to their stated length; the payloads of every container of a frame |
 | `oamd.rs` | payload 11 parsed by `truehd::structs::oamd` (same syntax); the renderer reads each update block in place, timed `sample_offset + 32 * block_offset_factor` |
 | `joc.rs` | payload 14: header, info, Huffman/delta decoding, dequantization, interpolation, the upmix |
@@ -78,7 +78,37 @@ SNR in dB. The low surround figures of the film mixes are the stand-in panner
 (heights and wide objects fold differently in Dolby's 5.1), not the decoder:
 with one source the panner is near exact and so is the match. As controls,
 an object at the centre or front-left speaker carries exactly the core
-channel's energy (+0.01 dB, -0.03 dB).
+channel's energy (+0.01 dB, -0.03 dB). Beds are placed at their speakers
+(before, at the room's centre, where `get_damf_pos` leaves an element without
+a position).
+
+The committed tone stream (`tests/data/sample_eac3joc.ec3`, `joc_dmx_config_idx`
+0, 12 dense bands) has one tone per element, so each object can be followed into
+the core. L, R, C 19.5, 8.2, 27.6 dB, shuffled 0.0, 0.6, 0.0 dB. The six beds
+and six of the ten objects decode to their own tone at one level (0.206 to
+0.213; the L, R and C beds are 0.213 in the core), every other tone 38 to 83 dB
+below, the object at 3500 Hz 29 dB. The objects at 3000 and 4000 Hz (JOC band 6
+with 3500, all three in R and Rs) and at 4500 and 5000 Hz (band 7, the same x
+and y, heights apart: one downmix) come out mixed (the other tone 3 to 6 dB
+below, at 4500 Hz 4 dB above): a matrix per band from the same two channels
+cannot part them. R's figure is the stand-in's: the core puts the right-wall
+objects into R and Rs otherwise than the stand-in pans them. The check now
+reports its ceiling per channel, what the stand-in reaches when the core is
+exactly the objects' downmix (the core projected onto the decoded objects):
+L, R, C 20.4, 8.3, 56.1 dB here (with the original unmixed tones R would
+reach 10.9 dB; JOC cannot deliver them unmixed). The tests ask a sounding
+front channel for its ceiling less 3 dB, or 12 dB where the ceiling is 15 dB
+or more, and 6 dB (8 dB there) over the shuffled control. The first frame's
+side information holds the objects silent (steep, `joc_offset_ts` 24 of 24
+slots), the second for 5 slots: part of what keeps C below its ceiling.
+
+A 7.1 stream with an AC-3 core (an AC-3 syncframe, bsid 6, then an E-AC-3
+dependent substream with Ls, Rs and Lrs/Rrs carrying OAMD and JOC in every
+frame, `joc_dmx_config_idx` 1, 15 bands, 11 objects; a film excerpt, not
+redistributable, checked locally): before, its program frames played as AC-3
+(no JOC); now 157 of 157 frames decode to objects. L, R, C 73.0, 72.1, 72.1 dB
+(ceilings 83.0, 82.1, 80.7), shuffled 0.1, 0.0, 1.1 dB; its seven bed-like objects match the core channel at
+their place by 68 to 79 dB (L, R, C, Lb, Rb) and 35 to 36 dB (Ls, Rs).
 
 ## Cost
 
@@ -104,4 +134,7 @@ core, plus about 10 ms/s for the core.
 A caller routes IEC 61937 type 21 (E-AC-3) and type 1 (AC-3) bursts here, found by
 `iec::Sniffer` (two bursts of one type). AC-3 (bsid up to 10, its length from
 `frmsizecod`) is decoded by the same libavcodec context and comes out
-undelayed; E-AC-3 always keeps the bank's 577 samples, objects or not.
+undelayed; E-AC-3 always keeps the bank's 577 samples, objects or not, and so
+does an AC-3 syncframe with E-AC-3 dependent substreams after it, which is an
+E-AC-3 program frame (TS 102 366 E.1.3.1.2) whose last dependent carries the
+JOC (TS 103 420 8.2).

@@ -4,7 +4,9 @@
 //! bypasses) and the metadata delayed by the bank's 577 samples to stay with
 //! them. A frame without JOC side information plays its core channels as
 //! beds, through the same delay, so a stream can switch without a jump. AC-3
-//! carries no JOC: its channels come out as decoded, undelayed.
+//! alone carries no JOC: its channels come out as decoded, undelayed. An AC-3
+//! syncframe followed by E-AC-3 dependent substreams (a 7.1 stream with an
+//! AC-3 core) is an E-AC-3 program frame, its JOC in the last dependent one.
 
 use super::emdf;
 use super::frame::ProgramFrame;
@@ -248,7 +250,10 @@ impl<C: Core> Decoder<C> {
         let n = f.samples();
         let h = f.independent();
         let (rate, dialnorm) = (h.sample_rate, h.dialnorm);
-        let ac3 = h.ac3().then_some(h.acmod);
+        // AC-3 alone; an AC-3 syncframe with dependent substreams after it is
+        // independent substream 0 of an E-AC-3 bit stream (TS 102 366
+        // E.1.3.1.2), and the last of them carries the stream's JOC (TS 103 420 8.2)
+        let ac3 = (h.ac3() && f.parts.len() == 1).then_some(h.acmod);
         if !self.decode_core(f, n) {
             // nothing of a frame whose core failed is trusted, its side
             // information neither, its header's rate neither (a corrupt
@@ -261,7 +266,10 @@ impl<C: Core> Decoder<C> {
             return unit;
         }
         let core = std::mem::take(&mut self.core_pcm);
-        let mut unit = if h.ac3() { self.ac3(&core, n, h.acmod) } else { self.eac3(f, &core, n) };
+        let mut unit = match ac3 {
+            Some(acmod) => self.ac3(&core, n, acmod),
+            None => self.eac3(f, &core, n),
+        };
         self.core_pcm = core;
         (unit.rate, unit.dialnorm) = (rate, dialnorm);
         self.last = Some((rate, dialnorm, ac3));
@@ -756,7 +764,34 @@ mod tests {
         joc_frame_at(&at)
     }
 
-    use super::super::testing::joc_frame_at;
+    use super::super::testing::{ac3_core_frame_at, joc_frame_at};
+
+    /// An AC-3 core with an E-AC-3 dependent substream after it is an E-AC-3
+    /// stream (TS 102 366 E.1.3.1.2): the JOC its dependent carries (TS 103
+    /// 420 8.2) decodes to objects, and without it its channels play as beds
+    /// through the same delay; an AC-3 syncframe alone plays undelayed.
+    #[test]
+    fn an_ac3_core_with_a_dependent_substream_carries_joc() {
+        use crate::eac3::joc::tests::sparse;
+        let j = sparse(2, 10);
+        let joc = ac3_core_frame_at(&[(emdf::JOC, &j, None)], true);
+        assert!(joc.independent().ac3() && joc.parts.len() == 2 && joc.carrier().0.dependent());
+        let mut d = Decoder::new(Failing { fails: &[], k: 0 });
+        let u = d.decode(&joc);
+        assert!(u.objects && d.joc_frames == 1, "{:?}", u.labels);
+        let mut d = Decoder::new(Failing { fails: &[], k: 0 });
+        let beds = d.decode(&ac3_core_frame_at(&[], false));
+        assert!(!beds.objects && d.joc_frames == 0);
+        let c = beds.labels.iter().position(|l| *l == "C").unwrap();
+        assert!(beds.pcm[c][..DELAY].iter().all(|v| *v == 0.0) && beds.pcm[c][DELAY..].iter().any(|v| *v != 0.0), "beds delayed");
+        let mut alone = joc.clone();
+        alone.bytes.truncate(alone.parts[0].1.end);
+        alone.parts.truncate(1);
+        let mut d = Decoder::new(Failing { fails: &[], k: 0 });
+        let u = d.decode(&alone);
+        let c = u.labels.iter().position(|l| *l == "C").unwrap();
+        assert!(!u.objects && u.pcm[c][..DELAY].iter().any(|v| *v != 0.0), "AC-3 alone undelayed");
+    }
 
     /// A frame whose core fails is played as a frame lost: its side
     /// information is not applied (a CRC-failed frame's JOC matrix is as

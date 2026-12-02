@@ -77,7 +77,8 @@ decoder; everything else is the same). Cross builds pass the toolchain to
 `ffmpeg/build.sh` (`--cross-prefix`, `--sysroot`, `--cpu`, `--extra-cflags`) and
 `--target` to cargo. Set `BD_FFMPEG_SOURCE` instead of `BD_FFMPEG_PREFIX` to have
 `build.rs` run `ffmpeg/build.sh` itself. `BD_EAC3_DIR` and `BD_DTS_DIR` point the corpus
-tests at directories of `.ec3` and `.dts` streams of your own.
+tests at directories of `.ec3` and `.dts` streams of your own; the E-AC-3 ones run on the
+committed JOC stream `tests/data/sample_eac3joc.ec3` first, with or without them.
 
 ## Licence
 

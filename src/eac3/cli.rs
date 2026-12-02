@@ -178,7 +178,8 @@ fn validate<C: super::Core>(data: &[u8], core: C, mut core2: C) -> Result<(), St
     }
     println!("{frames_used} frames; core channel vs objects panned from their positions:");
     for (a, b) in checks[0].result().iter().zip(checks[1].result()) {
-        println!("  {:3} SNR {:6.2} dB (gain {:.3})   control, positions shuffled: {:6.2} dB", a.name, a.snr_db, a.gain, b.snr_db);
+        let ceiling = a.ceiling_db.map_or("     -".into(), |v| format!("{v:6.2}"));
+        println!("  {:3} SNR {:6.2} dB (gain {:.3}, ceiling {ceiling} dB)   control, positions shuffled: {:6.2} dB", a.name, a.snr_db, a.gain, b.snr_db);
     }
     Ok(())
 }

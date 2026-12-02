@@ -1,21 +1,43 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! The E-AC-3 JOC decoder on real streams: raw `.ec3` files in the directory
-//! `BD_EAC3_DIR` names (skipped when unset). Without a reference
-//! decoder the objects are checked against the core they upmix: panned back
-//! to 5.0 from their own positions they must give the front channels that
-//! carry sound again, far better than with their positions shuffled. The
-//! shuffle is a control only where it moves a sounding object: in a stream
-//! whose sounding objects all share one position it changes nothing, and the
+//! The E-AC-3 JOC decoder on real streams: the committed
+//! `tests/data/sample_eac3joc.ec3` (a tone per element: the beds of a 5.1 and
+//! ten objects on the right wall, behind and wide), then the raw `.ec3` files
+//! in the directory `BD_EAC3_DIR` names, if set. Without a reference decoder
+//! the objects are checked against the core they upmix: panned back to 5.0
+//! from their own positions they must give the front channels that carry
+//! sound again, far better than with their positions shuffled. The shuffle is
+//! a control only where it moves a sounding object: in a stream whose
+//! sounding objects all share one position it changes nothing, and the
 //! control is skipped, saying so.
+//!
+//! How well they can match is the stand-in panner's (`validate`), and that
+//! is measured per stream and channel: its ceiling, what it reaches when the
+//! core is exactly the objects' downmix (`Check::push`). A sounding front
+//! channel must come within 3 dB of its ceiling, and past 12 dB where the
+//! ceiling is 15 dB or more; the shuffled control must fall 6 dB below it,
+//! 8 dB where the ceiling is 15 dB or more. On the tone stream the ceiling
+//! of R is 8.3 dB: Dolby's downmix folds its right-wall objects into R and
+//! Rs otherwise than the stand-in pans them.
 #![cfg(feature = "eac3-ffmpeg")]
 
-use bitstream_decoders::eac3::{Core, Source, ffmpeg::Ffmpeg, frame, qmf, spdif, validate::{CHANNELS, Check}};
+use bitstream_decoders::eac3::{Core, Source, emdf, ffmpeg::Ffmpeg, frame, joc, qmf, spdif, validate::{CHANNELS, Check, element_positions}};
 
 fn streams() -> Vec<std::path::PathBuf> {
-    let Ok(dir) = std::env::var("BD_EAC3_DIR") else { return Vec::new() };
-    let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "ec3")).collect();
-    v.sort();
+    let mut v = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample_eac3joc.ec3")];
+    let Ok(dir) = std::env::var("BD_EAC3_DIR") else { return v };
+    let mut more: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "ec3")).collect();
+    more.sort();
+    v.extend(more);
     v
+}
+
+/// Whether the frame's downmix carries the 90 degree shift (JOC downmix
+/// configurations 3 and 4, TS 103 420 table 47).
+fn shifted(f: &frame::ProgramFrame) -> bool {
+    emdf::find(f.carrier().1)
+        .and_then(|p| p.into_iter().find(|p| p.id == emdf::JOC))
+        .and_then(|p| joc::Joc::parse(&p.bytes).ok())
+        .is_some_and(|j| matches!(j.dmx_config, 3 | 4))
 }
 
 fn program_frames(data: &[u8]) -> Vec<frame::ProgramFrame> {
@@ -35,8 +57,8 @@ const SILENT: f64 = 1e-9;
 /// downmix is the same downmix, no control.
 fn shuffle_moves_sound(u: &bitstream_decoders::eac3::Unit, permute: usize) -> bool {
     let Some(md) = u.oamd.first() else { return false };
-    let pos = md.get_damf_pos();
-    let at = |e: usize| pos.get(e).and_then(|b| b.first()).copied();
+    let pos = element_positions(md);
+    let at = |e: usize| pos.get(e).copied().flatten();
     let objs: Vec<usize> = (0..u.pcm.len()).filter(|&e| u.labels[e] != "LFE").collect();
     objs.iter().enumerate().any(|(k, &e)| u.pcm[e].iter().any(|v| *v != 0.0) && at(e) != at(objs[(k + permute) % objs.len()]))
 }
@@ -56,6 +78,7 @@ fn objects_downmix_to_the_core() {
             src.push_syncframes(&f.bytes);
             src.finish();
             let c = core.decode(&f).unwrap();
+            let shifted = shifted(&f);
             for (n, x) in c.channels.iter().zip(&c.pcm) {
                 if let Some(i) = CHANNELS.iter().position(|y| y == n) {
                     energy[i] += x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
@@ -65,8 +88,8 @@ fn objects_downmix_to_the_core() {
             while let Some(u) = src.next_unit() {
                 assert!(u.objects, "{}: no objects", path.display());
                 moved |= shuffle_moves_sound(&u, shuffled.permute);
-                ok.push(&u, &c, true);
-                shuffled.push(&u, &c, true);
+                ok.push(&u, &c, shifted);
+                shuffled.push(&u, &c, shifted);
             }
         }
         let d = &src.decoder;
@@ -78,9 +101,23 @@ fn objects_downmix_to_the_core() {
             eprintln!("{}: every sounding object shares its position with the one the shuffle gives it, no control", path.display());
         }
         for i in sounding {
-            assert!(a[i].snr_db > 12.0, "{}: {:?}", path.display(), a[i]);
-            assert!(!moved || a[i].snr_db > b[i].snr_db + 8.0, "{}: {:?} vs shuffled {:?}", path.display(), a[i], b[i]);
+            let ceiling = a[i].ceiling_db.expect("a sounding front channel has a ceiling");
+            let (bar, margin) = if ceiling >= 15.0 { (12.0, 8.0) } else { (ceiling - 3.0, 6.0) };
+            eprintln!(
+                "{}: {} SNR {:.2} dB (gain {:.3}), ceiling {:.2} dB, bar {:.2} dB; shuffled {:.2} dB",
+                path.display(),
+                a[i].name,
+                a[i].snr_db,
+                a[i].gain,
+                ceiling,
+                bar,
+                b[i].snr_db
+            );
+            assert!(a[i].snr_db > bar, "{}: {:?}", path.display(), a[i]);
+            assert!(!moved || a[i].snr_db > b[i].snr_db + margin, "{}: {:?} vs shuffled {:?}", path.display(), a[i], b[i]);
         }
+        // the committed stream's objects sit apart: its control always runs
+        assert!(moved || !path.ends_with("tests/data/sample_eac3joc.ec3"), "{}: no control", path.display());
     }
 }
 

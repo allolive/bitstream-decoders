@@ -64,3 +64,8 @@ Test data
 ---------
 tests/data/README.md gives each file's origin and licence; the truehd streams and the
 dca fixtures are Apache-2.0 (tests/data/truehd/LICENSE, LICENSES/Apache-2.0.txt).
+tests/data/sample_eac3joc.ec3 is the E-AC-3 JOC test stream of AndroidX Media
+(https://github.com/androidx/media, libraries/test_data/src/test/assets/media/ts/), by The
+Android Open Source Project, added to ExoPlayer by google/ExoPlayer pull request #7026;
+unchanged, under the Apache License 2.0 (LICENSES/Apache-2.0.txt). That repository has no
+NOTICE file.

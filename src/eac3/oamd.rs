@@ -29,12 +29,21 @@ pub fn lfe_elements(p: &ObjectAudioMetadataPayload) -> Vec<bool> {
 /// The same for the first `most` elements, into `out` (its room kept).
 pub fn lfe_elements_into(p: &ObjectAudioMetadataPayload, most: usize, out: &mut Vec<bool>) {
     out.clear();
+    out.extend(bed_labels(p).take(most).map(|bed| bed == Some(SpeakerLabels::LFE as usize)));
+}
+
+/// For each OAMD element, the speaker it is the bed of, if it is one: beds
+/// carry no position of their own (TS 103 420 5.3), their speaker places them.
+pub fn bed_speakers(p: &ObjectAudioMetadataPayload) -> Vec<Option<SpeakerLabels>> {
+    bed_labels(p).map(|bed| bed.and_then(|i| SpeakerLabels::from_u8(i as u8))).collect()
+}
+
+/// The speaker label code of each element that is a bed, in element order:
+/// the beds come first, their speakers those of the bed assignments in order.
+fn bed_labels(p: &ObjectAudioMetadataPayload) -> impl Iterator<Item = Option<usize>> + '_ {
     let pa = &p.program_assignment;
     let mut beds = pa.bed_assignment.iter().flat_map(|b: &BedAssignment| b.0.iter().enumerate().filter_map(|(i, &on)| on.then_some(i)));
-    for i in 0..p.object_count.min(most) {
-        let bed = if i < pa.num_bed_objects { beds.next() } else { None };
-        out.push(bed == Some(SpeakerLabels::LFE as usize));
-    }
+    (0..p.object_count).map(move |i| if i < pa.num_bed_objects { beds.next() } else { None })
 }
 
 #[cfg(test)]
@@ -66,6 +75,7 @@ mod tests {
         assert_eq!(v, [false, true], "the first two only, the room kept");
         let objects = ObjectAudioMetadataPayload { object_count: 2, ..Default::default() };
         assert_eq!(lfe_elements(&objects), [false, false]);
+        assert_eq!(bed_speakers(&p), [Some(SpeakerLabels::C), Some(SpeakerLabels::LFE), Some(SpeakerLabels::L), None, None]);
     }
 
     /// A payload that does not read is none, never a panic.
