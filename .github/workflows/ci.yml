@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FFMPEG_VERSION: "9.0.2"
+
+jobs:
+  test:
+    name: build and test (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: FFmpeg's E-AC-3 decoder, LGPL-only
+        run: |
+          sudo apt-get update && sudo apt-get install -y nasm
+          url=$(sed -n 's/^url=//p' ffmpeg/PIN); sha=$(sed -n 's/^sha256=//p' ffmpeg/PIN)
+          curl -fsSL -o ffmpeg.tar.xz "$url"
+          sh ffmpeg/build.sh --source ffmpeg.tar.xz --sha256 "$sha" --prefix "$PWD/ffmpeg-out" --jobs 4
+          grep -q 'License: LGPL version 2.1 or later' ffmpeg-out/configure.out
+      - name: tests
+        run: BD_FFMPEG_PREFIX=$PWD/ffmpeg-out cargo test --release --features capi,tools
+      - name: tests without the E-AC-3 core
+        run: cargo test --release --no-default-features --features capi
+      - name: the shared library and its exports
+        run: |
+          BD_FFMPEG_PREFIX=$PWD/ffmpeg-out RUSTFLAGS="--remap-path-prefix=$PWD=bitstream-decoders --remap-path-prefix=$HOME/.cargo=cargo" \
+            cargo rustc --release --lib --features capi --crate-type cdylib
+          so=target/release/libbitstream_decoders.so
+          readelf -d "$so" | grep NEEDED
+          ! nm -D --defined-only "$so" | awk '{print $3}' | grep -v '^bd_'
+          ! strings "$so" | grep -F "$PWD"
+      - name: the C ABI from C
+        run: |
+          cc -Wall -Werror tests/c/smoke.c -Iinclude -Ltarget/release -lbitstream_decoders -Wl,-rpath,$PWD/target/release -o smoke
+          ./smoke tests/data/truehd/fba_atmos_obj.mlp vendor/dca/tests/fixtures/dts_core_tone_10f.dts tests/data/tones-5.1.ec3
+      - name: vendored crates
+        run: |
+          cargo test --release --manifest-path vendor/dca/Cargo.toml
+          cargo test --release --manifest-path vendor/auro/Cargo.toml
+
+  aarch64:
+    name: build and test (aarch64, under qemu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+      - name: FFmpeg's E-AC-3 decoder, LGPL-only
+        run: |
+          url=$(sed -n 's/^url=//p' ffmpeg/PIN); sha=$(sed -n 's/^sha256=//p' ffmpeg/PIN)
+          curl -fsSL -o ffmpeg.tar.xz "$url"
+          sh ffmpeg/build.sh --source ffmpeg.tar.xz --sha256 "$sha" --prefix "$PWD/ffmpeg-out" --jobs 4 \
+            --arch aarch64 --cross-prefix aarch64-linux-gnu- --cpu cortex-a53+crc+fp+simd \
+            --extra-cflags "-march=armv8-a+crc+fp+simd -mabi=lp64 -mtune=cortex-a53 -mno-outline-atomics -O2 -fomit-frame-pointer -DNDEBUG"
+      - name: tests
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+        run: BD_FFMPEG_PREFIX=$PWD/ffmpeg-out cargo test --release --target aarch64-unknown-linux-gnu --features capi,tools
+      - name: the shared library
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          BD_FFMPEG_PREFIX=$PWD/ffmpeg-out RUSTFLAGS="--remap-path-prefix=$PWD=bitstream-decoders --remap-path-prefix=$HOME/.cargo=cargo" \
+            cargo rustc --release --lib --target aarch64-unknown-linux-gnu --features capi --crate-type cdylib
+          so=target/aarch64-unknown-linux-gnu/release/libbitstream_decoders.so
+          ! strings "$so" | grep -F "$PWD"
+          mkdir -p dist && cp "$so" include/bitstream_decoders.h dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libbitstream_decoders-aarch64
+          path: dist/
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, aarch64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libbitstream_decoders-aarch64
+          path: dist
+      - name: source tarballs and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=${GITHUB_REF_NAME}
+          git archive --format=tar.gz --prefix=bitstream-decoders-$tag/ -o dist/bitstream-decoders-$tag-src.tar.gz HEAD
+          url=$(sed -n 's/^url=//p' ffmpeg/PIN); sha=$(sed -n 's/^sha256=//p' ffmpeg/PIN)
+          curl -fsSL -o dist/$(basename "$url") "$url"
+          echo "$sha  dist/$(basename "$url")" | sha256sum -c
+          mv dist/libbitstream_decoders.so dist/libbitstream_decoders-$tag-aarch64.so
+          (cd dist && sha256sum * > SHA256SUMS)
+          gh release create "$tag" dist/* --title "$tag" --notes "libbitstream_decoders.so for aarch64 (Linux, glibc), its header, and the source of the library and of the FFmpeg release it links. LGPL-3.0-or-later."

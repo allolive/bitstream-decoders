@@ -1,0 +1,54 @@
+[package]
+name = "bitstream-decoders"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Decoders for the bitstreams a media player passes through over IEC 61937: TrueHD (MLP) and Atmos object metadata, AC-3 and E-AC-3 with JOC objects, DTS, DTS-HD Master Audio, DTS:X and Auro-3D, into PCM, element descriptions and timing"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/allolive/bitstream-decoders"
+readme = "README.md"
+keywords = ["truehd", "eac3", "dts", "iec61937", "atmos"]
+categories = ["multimedia::audio"]
+
+[lib]
+name = "bitstream_decoders"
+# libbitstream_decoders.so: `cargo rustc --release --lib --features capi --crate-type cdylib`
+# (an rlib by default, so that a crate using the Rust API next to the .so links no second copy)
+crate-type = ["rlib"]
+
+[features]
+default = ["eac3-ffmpeg"]
+# the E-AC-3 core: FFmpeg's AC-3/E-AC-3 decoder (LGPL-2.1-or-later), built from the pinned
+# source tarball (ffmpeg/) and linked statically, its symbols hidden
+eac3-ffmpeg = []
+# the C ABI (src/capi.rs, include/bitstream_decoders.h): what libbitstream_decoders.so exports
+capi = []
+# the generators the unit tests use, for a caller's own tests (never in a release build)
+test-support = []
+# the E-AC-3 tool (examples/eac3-tool.rs): info, decode, validate, bench
+tools = ["dep:hound"]
+
+[dependencies]
+# the E-AC-3 tool writes WAV files (feature `tools`)
+hound = { version = "3", optional = true }
+# the QMF banks of JOC
+rustfft = "6.4"
+# Auro-3D: the Auro-Codec side channel in the low bits of a lossless carrier (Apache-2.0)
+auro = { path = "vendor/auro" }
+# DTS, DTS-HD Master Audio and High Resolution: a Rust port of FFmpeg's decoder (LGPL-2.1-or-later)
+dca = { path = "vendor/dca" }
+# TrueHD and the object metadata (Apache-2.0)
+truehd = "0.7.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "unwind"
+
+# truehd 0.7.2 with fixes (vendor/truehd; VENDORED.md lists what changed from the published crate)
+[patch.crates-io]
+truehd = { path = "vendor/truehd" }
+
+[[example]]
+name = "eac3-tool"
+required-features = ["tools"]

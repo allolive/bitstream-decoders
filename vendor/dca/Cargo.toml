@@ -1,0 +1,26 @@
+# Modified 2026-11 by the bitstream-decoders contributors: see VENDORED.md.
+
+[package]
+name = "dca"
+version = "0.9.0"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+description = "Independent DTS Coherent Acoustics (DCA) bitstream parser and decoder"
+repository = "https://github.com/harletty/harletty-bridge"
+rust-version = "1.89.0"
+
+[lib]
+name = "dca"
+crate-type = ["lib"]
+
+[dependencies]
+log = "0.4"
+thiserror = "2.0"
+
+# `--cfg dca_force_scalar` keeps the decoder on its portable code and
+# `--cfg dca_force_avx2` off its AVX-512 code (see `src/cpu.rs`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(dca_force_scalar)',
+    'cfg(dca_force_avx2)',
+] }

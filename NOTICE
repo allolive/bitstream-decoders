@@ -1,0 +1,63 @@
+bitstream-decoders
+==================
+
+Copyright (C) 2026 the bitstream-decoders contributors.
+
+This library is free software: you can redistribute it and/or modify it under the terms
+of the GNU Lesser General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version (LICENSE: the
+LGPL-3.0 text, followed by the GPL-3.0 text it refers to). It is distributed WITHOUT ANY
+WARRANTY; see the licence for details.
+
+The library contains, or is built from, the following works by others. Each keeps its
+own licence; the combination is distributed under LGPL-3.0-or-later terms, which every
+one of them allows (Apache-2.0 and MIT are compatible with version 3 of the GNU
+licences).
+
+
+FFmpeg (libavcodec, libavutil): the E-AC-3 core
+-----------------------------------------------
+The shared library links, statically, FFmpeg's AC-3/E-AC-3 decoder and the parts of
+libavutil it needs, built from the FFmpeg release named in ffmpeg/PIN with only those
+components enabled and without --enable-gpl or --enable-version3 (ffmpeg/build.sh
+refuses any configuration that is not "LGPL version 2.1 or later"). FFmpeg is
+Copyright (c) 2000-2026 the FFmpeg developers (https://ffmpeg.org/), licensed under the
+GNU Lesser General Public License version 2.1 or later (LICENSES/LGPL-2.1.txt). Its
+source is the release tarball named in ffmpeg/PIN, unmodified (ffmpeg/build.sh only
+replaces the build machine's paths in the generated config.h); a release of this library
+carries it beside its own source.
+
+
+dca (vendor/dca): DTS, DTS-HD and DTS:X
+---------------------------------------
+A Rust translation of FFmpeg's DCA decoder (libavcodec dca*.c, synth_filter.c and the
+tables they use), by the harletty contributors (https://github.com/harletty/harletty-bridge),
+under LGPL-2.1-or-later. The FFmpeg files it translates are by Gildas Bazin, Benjamin
+Zores, Benjamin Larsson, Konstantin Shishkov, foo86, Daniil Cherednik and Michael
+Niedermayer, as vendor/dca/NOTICE lists file by file. Modified by the bitstream-decoders
+contributors as vendor/dca/VENDORED.md says.
+
+
+truehd (vendor/truehd): TrueHD (MLP) and its object metadata
+------------------------------------------------------------
+The truehd crate 0.7.2 by Rainbaby (https://github.com/truehdd/truehdd), under the
+Apache License 2.0 (vendor/truehd/LICENSE, LICENSES/Apache-2.0.txt). Modified by the
+bitstream-decoders contributors as vendor/truehd/VENDORED.md says; each changed file
+says so at its top.
+
+
+auro (vendor/auro): Auro-3D
+---------------------------
+The Auro-Codec side-channel detector by the harletty contributors
+(https://github.com/harletty/harletty-bridge, directory auro/), under the Apache License
+2.0 (vendor/auro/LICENSE, LICENSES/Apache-2.0.txt), whose root notice reads "Copyright
+2025 Rainbaby". It contains material from almirus/Orua-D3
+(https://github.com/almirus/Orua-D3), Copyright (c) 2026 almirus, under the MIT licence,
+whose text is in vendor/auro/NOTICE. Modified by the bitstream-decoders contributors as
+vendor/auro/VENDORED.md says.
+
+
+Test data
+---------
+tests/data/README.md gives each file's origin and licence; the truehd streams and the
+dca fixtures are Apache-2.0 (tests/data/truehd/LICENSE, LICENSES/Apache-2.0.txt).
