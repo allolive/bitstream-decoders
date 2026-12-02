@@ -40,10 +40,13 @@ contributors as vendor/dca/VENDORED.md says.
 
 truehd (vendor/truehd): TrueHD (MLP) and its object metadata
 ------------------------------------------------------------
-The truehd crate 0.7.2 by Rainbaby (https://github.com/truehdd/truehdd), under the
-Apache License 2.0 (vendor/truehd/LICENSE, LICENSES/Apache-2.0.txt). Modified by the
-bitstream-decoders contributors as vendor/truehd/VENDORED.md says; each changed file
-says so at its top.
+The truehd crate 0.8.0 by Rainbaby (https://github.com/truehdd/truehdd), under the
+Apache License 2.0 (vendor/truehd/LICENSE, LICENSES/Apache-2.0.txt), whose NOTICE
+(vendor/truehd/NOTICE) reads "Copyright 2025-2026 Rainbaby"; and the oamd crate 0.1.3 it
+reads object metadata with, by Rainbaby (https://github.com/truehdd/oamd), under the same
+licence (vendor/oamd/LICENSE, vendor/oamd/NOTICE). Modified by the bitstream-decoders
+contributors as vendor/truehd/VENDORED.md and vendor/oamd/VENDORED.md say; each changed
+file says so at its top.
 
 
 auro (vendor/auro): Auro-3D

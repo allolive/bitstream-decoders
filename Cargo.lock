@@ -101,6 +101,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oamd"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "bitstream-io",
+ "log",
+]
+
+[[package]]
 name = "primal-check"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -190,11 +199,12 @@ dependencies = [
 
 [[package]]
 name = "truehd"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bitstream-io",
  "log",
+ "oamd",
  "thiserror",
 ]
 

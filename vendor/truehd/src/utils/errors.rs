@@ -34,13 +34,12 @@ macro_rules! log_or_err {
                 return Err(error);
             }
 
-            match level {
-                ::log::Level::Error => ::log::error!("{}", error),
-                ::log::Level::Warn => ::log::warn!("{}", error),
-                ::log::Level::Info => ::log::info!("{}", error),
-                ::log::Level::Debug => ::log::debug!("{}", error),
-                ::log::Level::Trace => ::log::trace!("{}", error),
-            }
+            ::log::log!(
+                level,
+                code:% = $crate::utils::diagnostic::Rule::rule_id(&error);
+                "{}",
+                error
+            );
 
             if collecting {
                 $crate::utils::diagnostic::record_owned(&mut *$state, level, error, $bit);
@@ -81,6 +80,9 @@ pub enum DecodeError {
 
     #[error("Outputs in substream {substream} use more than max_bits {max_bits} bits")]
     OutputsExceedMaxBits { substream: usize, max_bits: u8 },
+
+    #[error("Object audio metadata cannot be read: {0}")]
+    UnreadableObjectAudioMetadata(String),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -93,6 +95,9 @@ pub enum ExtractError {
 
     #[error("Parity check failed for frame")]
     ParityCheckFailed,
+
+    #[error("Major sync declares {0} substreams, outside 1 to 4")]
+    InvalidSubstreamCount(usize),
 
     #[error("Insufficient buffer data for frame extraction")]
     InsufficientData,
@@ -294,8 +299,8 @@ pub enum ExtraDataError {
     #[error("evo_frame() in extra_data does not begin on a byte boundary")]
     EvoFrameMisaligned,
 
-    #[error("evo_frame() does not read within its evo_frame_byte_length = {0}")]
-    EvoFrameUnreadable(u16),
+    #[error("evo_frame() reads past the end of extra_data. extra_data_length = {extra_len}")]
+    EvoFrameOverrun { extra_len: u16 },
 
     #[error(
         "evo_frame() padding bits should be all zeros. Please submit a sample if you see this."
@@ -358,9 +363,6 @@ pub enum MatrixError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum RestartHeaderError {
-    #[error("0x31EA needs two noise channels after its matrix channels, within 16. Read max_matrix_chan {0}")]
-    NoRoomForNoiseChannels(u8),
-
     #[error("restart_sync_word must be 0x31EA, 0x31EB or 0x31EC. Read {0:#06X}")]
     InvalidRestartSyncWord(u16),
 
@@ -438,6 +440,12 @@ pub enum RestartHeaderError {
         "Second occurrence of max_bits does not match first. First: {first:#02X}, Second: {second:#02X}"
     )]
     MaxBitsMismatch { first: u8, second: u8 },
+
+    #[error("min_chan must be <= max_chan + 1. Read {min} and {max}")]
+    ChannelRangeReversed { min: u8, max: u8 },
+
+    #[error("max_matrix_chan must be <= 13 with restart_sync_word 0x31EA. Read {0}")]
+    MatrixChannelsLeaveNoNoise(u8),
 
     #[error("Channel assignment ch_assign[{index}] = {value} exceeds max_matrix_chan {max}")]
     ChannelAssignTooHigh { index: usize, value: u8, max: u8 },
@@ -579,9 +587,6 @@ pub enum SubstreamError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum SyncError {
-    #[error("More substreams than an access unit carries (4). Read {0}")]
-    TooManySubstreams(usize),
-
     #[error("Invalid format_sync, Read {0:#08X}")]
     InvalidFormatSync(u32),
 
@@ -613,6 +618,9 @@ pub enum SyncError {
     #[error("substreams must be constant throughout the stream. Read {read}, expected {expected}")]
     SubstreamCountMismatch { read: usize, expected: usize },
 
+    #[error("substreams must be 1 to 4. Read {0}")]
+    InvalidSubstreamCount(usize),
+
     #[error("Invalid major_sync_info, CRC failed. Calculated {calculated:#04X}, Read {read:#04X}")]
     MajorSyncCrcMismatch { calculated: u16, read: u16 },
 
@@ -638,9 +646,6 @@ pub enum SyncError {
 
     #[error("Reserved bits in channel_meaning should be 0. Read {0:#04X}")]
     ReservedChannelMeaningNonZero(u8),
-
-    #[error("extra_channel_meaning read {read} bits, past its length of {length}")]
-    ExtraChannelMeaningOverrun { read: u64, length: u64 },
 
     #[error(
         "extended_substream_info must be constant throughout the FBA stream. Read {read:#X}, expected {expected:#X}"

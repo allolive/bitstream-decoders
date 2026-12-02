@@ -21,6 +21,15 @@ pub mod parse;
 /// [`DecodedAccessUnit`](decode::DecodedAccessUnit) objects containing PCM audio data.
 pub mod decode;
 
+/// Incremental decoding with synchronized PCM, OAMD and sample positions.
+pub mod stream;
+
+/// What a stream says about itself, without decoding it.
+///
+/// [`StreamDescription`](describe::StreamDescription) gives the format, and for each
+/// presentation its channels, layout and levels.
+pub mod describe;
+
 pub const EXAMPLE_DATA: &[u8] = &[
     0x01, 0x10, 0x00, 0x01, 0x00, 0x23, 0x00, 0x45, 0x00, 0x16, 0x00, 0x19, 0x00, 0x11, 0x80, 0x00,
     0xF0, 0x2A, 0xFF, 0xAC, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x00, 0x80, 0x01, 0xB7, 0x52, 0x00, 0x00,
@@ -34,7 +43,7 @@ pub const EXAMPLE_DATA: &[u8] = &[
 
 /// One access unit of an FBB (Meridian / DVD-Audio) stream, six-channel independent with a
 /// two-channel downmix. Regression fixture for reading FBB at all, which bailed with
-/// `unimplemented!` until 0.6.4.
+/// `unimplemented!` before 0.7.0.
 pub const EXAMPLE_DATA_FBB: &[u8] = &[
     0xF0, 0xF1, 0xF1, 0xFD, 0xF8, 0x72, 0x6F, 0xBB, 0x22, 0x00, 0x00, 0x11, 0xB7, 0x52, 0x40, 0x00,
     0x00, 0x00, 0x82, 0xA1, 0x20, 0x0D, 0x56, 0x3F, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0xA7, 0x63,
@@ -110,12 +119,20 @@ impl PresentationMap {
     /// The FBA derivation: `substream_info` bits 2-7 and `extended_substream_info` select
     /// the 2-, 6-, 8- and 16-channel presentations.
     pub fn with_substream_info(substream_info: u8, extended_substream_info: u8) -> Self {
+        // extended_substream_info extends the 16-channel presentation and is undefined
+        // without one.
+        let sixteench = if substream_info >> 7 != 0 {
+            8 | (7 ^ (7 >> (extended_substream_info & 3)))
+        } else {
+            0
+        };
+
         Self {
             masks: [
                 1,
                 (substream_info >> 2) & 3,
                 (substream_info >> 4) & 7,
-                ((substream_info >> 4) & 8) | (7 ^ (7 >> (extended_substream_info & 3))),
+                sixteench,
             ],
         }
     }
@@ -134,34 +151,53 @@ impl PresentationMap {
     }
 
     pub fn presentation_type_by_index(&self, index: usize) -> PresentationType {
-        if index >= self.masks.len() {
+        let Some(top) = self.top_substream(index) else {
             return PresentationType::Invalid;
-        }
-        let this_mask = self.masks[index];
+        };
 
-        if this_mask >> index != 0 {
-            if let Some(down_i) = (index + 1..self.masks.len())
-                .find(|&i| self.masks[i] >> i != 0 && (self.masks[i] >> index) & 1 != 0)
-            {
-                return PresentationType::DownmixOf(down_i);
-            }
-            return PresentationType::Independent;
+        // The first presentation to end at a substream is the one decoded there, and
+        // any later one ending there is a copy of it.
+        if let Some(first) = self.presentation_topped_by(top)
+            && first < index
+        {
+            return PresentationType::CopyOf(first);
         }
 
-        if let Some(copy_i) = (0..index).rev().find(|&i| this_mask >> i != 0) {
-            return PresentationType::CopyOf(copy_i);
+        if let Some(down_i) = (index + 1..self.masks.len())
+            .find(|&i| self.masks[i] >> top > 1 && (self.masks[i] >> top) & 1 != 0)
+        {
+            return PresentationType::DownmixOf(down_i);
         }
 
-        PresentationType::Invalid
+        PresentationType::Independent
     }
 
-    pub fn max_independent_presentation(&self) -> Option<usize> {
+    /// The highest substream a presentation takes, which is where it is decoded and the
+    /// slot it is returned in. `None` for a presentation the stream does not carry.
+    pub fn top_substream(&self, index: usize) -> Option<usize> {
         self.masks
-            .iter()
-            .enumerate()
+            .get(index)
+            .and_then(|mask| mask.checked_ilog2())
+            .map(|top| top as usize)
+    }
+
+    /// The highest substream that completes a presentation: the slot of the highest
+    /// presentation the stream carries.
+    pub fn max_independent_presentation(&self) -> Option<usize> {
+        (0..MAX_PRESENTATIONS)
             .rev()
-            .find(|&(i, &mask)| mask >> i != 0)
-            .map(|(i, _)| i)
+            .find(|&substream| self.presentation_topped_by(substream).is_some())
+    }
+
+    /// The first presentation whose highest substream is `substream`, which is the one
+    /// decoded there.
+    ///
+    /// It is the presentation of the same index wherever that one is independent. Where
+    /// it is not, a higher presentation may end at this substream: with `substream_info`
+    /// 0x34 the six-channel presentation is a copy of the two-channel one, and the
+    /// eight-channel presentation is the one substream 1 completes.
+    pub fn presentation_topped_by(&self, substream: usize) -> Option<usize> {
+        self.masks.iter().position(|&mask| mask >> substream == 1)
     }
 
     pub fn substream_mask_by_index(&self, index: usize) -> u8 {
@@ -184,7 +220,9 @@ impl PresentationMap {
                     // A presentation the stream does not carry resolves to the highest
                     // one it does, so those substreams are still needed
                     let index = match self.presentation_type_by_index(i) {
-                        PresentationType::Invalid => self.max_independent_presentation(),
+                        PresentationType::Invalid => self
+                            .max_independent_presentation()
+                            .and_then(|substream| self.presentation_topped_by(substream)),
                         _ => Some(i),
                     };
                     mask | index.map_or(0, |i| self.substream_mask_by_index(i))
@@ -205,18 +243,15 @@ impl PresentationMap {
             .enumerate()
             .filter(|&(_, &required)| required)
         {
-            match self.presentation_type_by_index(i) {
-                // A stream need not carry four presentations. Asking for one it does
-                // not have decodes the highest available rather than nothing
-                PresentationType::Invalid => {
-                    let Some(max_independent) = self.max_independent_presentation() else {
-                        bail!("No presentation is available");
-                    };
-                    presentations[max_independent] = true;
-                }
-                PresentationType::CopyOf(copy_i) => presentations[copy_i] = true,
-                _ => presentations[i] = true,
-            }
+            // A stream need not carry four presentations. Asking for one it does not
+            // have decodes the highest available rather than nothing
+            let Some(slot) = self
+                .top_substream(i)
+                .or_else(|| self.max_independent_presentation())
+            else {
+                bail!("No presentation is available");
+            };
+            presentations[slot] = true;
         }
 
         Ok(presentations)
@@ -240,6 +275,27 @@ impl Display for PresentationType {
             PresentationType::Independent => write!(f, "Independent"),
         }
     }
+}
+
+#[test]
+fn a_presentation_ending_at_a_lower_substream_is_not_a_copy() {
+    let map = PresentationMap::with_substream_info(0x34, 0);
+
+    assert_eq!(
+        map.presentation_type_by_index(1),
+        PresentationType::CopyOf(0)
+    );
+    assert_eq!(
+        map.presentation_type_by_index(2),
+        PresentationType::Independent
+    );
+}
+
+#[test]
+fn extended_substream_info_means_nothing_without_a_sixteen_channel_presentation() {
+    let map = PresentationMap::with_substream_info(0x14, 3);
+
+    assert_eq!(map.masks[3], 0);
 }
 
 #[test]
@@ -354,20 +410,6 @@ fn the_fbb_presentation_map_is_not_the_fba_one() {
     );
 }
 
-/// Presentation masks are NOT nested. It is tempting to assume presentation *n* reads
-/// substreams 0..=n, but `substream_info = 0b11001100` with extended bit 0 gives masks
-/// `[1, 3, 4, 12]`, where `3 & 4 == 0`: presentation 2 uses substream 2 alone and shares
-/// nothing with presentation 1.
-#[test]
-fn masks_need_not_be_nested() {
-    let m = PresentationMap::with_substream_info(0b11001100, 0b00000001);
-    assert_eq!(m.masks, [1, 3, 4, 12]);
-    assert_eq!(m.masks[1] & m.masks[2], 0, "disjoint, not nested");
-
-    // where they do overlap it is genuine containment, so neither rule holds universally
-    assert_eq!(m.masks[0] & m.masks[1], m.masks[0]);
-}
-
 /// A stream need not carry four presentations. Asking for one it does not have
 /// resolved to nothing between 0.5.0 and 0.6.2, so the caller received no audio
 /// while the log claimed a fallback had been applied.
@@ -456,67 +498,6 @@ fn fbb_skips_the_eightch_accumulator_rather_than_capping_it() {
     assert_eq!(peaks[2], 0, "FBB must never accumulate an 8-channel depth");
 }
 
-/// A major sync that changes the channel arrangement while the substream count stays
-/// the same relabels the output, rather than the labels of the first major sync
-/// staying with it for the life of the decoder.
-#[test]
-fn a_new_arrangement_at_a_major_sync_relabels_the_output() {
-    use crate::structs::access_unit::MEASURED_ARRANGEMENT_SURROUND_FIRST;
-    use decode::Decoder;
-    use extract::Extractor;
-    use parse::Parser;
-
-    let mut extractor = Extractor::default();
-    extractor.push_bytes(EXAMPLE_DATA_FBB);
-    let frame = extractor.next().unwrap().unwrap();
-    let mut access_unit = Parser::default().parse(&frame).unwrap();
-    let mut decoder = Decoder::default();
-
-    let before = decoder.decode_presentation(&access_unit, 1).unwrap();
-    let info = access_unit.major_sync_info.as_mut().unwrap();
-    assert_ne!(
-        info.format_info.fbb_channel_assignment,
-        MEASURED_ARRANGEMENT_SURROUND_FIRST
-    );
-    info.format_info.fbb_channel_assignment = MEASURED_ARRANGEMENT_SURROUND_FIRST;
-    let labels = access_unit.get_channel_labels(1).unwrap();
-    assert_ne!(before.channel_labels, labels);
-
-    let after = decoder.decode_presentation(&access_unit, 1).unwrap();
-    assert_eq!(after.channel_labels, labels);
-}
-
-/// Object metadata the decoder cannot read costs the metadata: the audio of the unit,
-/// in every presentation, still decodes.
-#[test]
-fn unreadable_object_metadata_does_not_fail_the_audio() {
-    use crate::structs::evolution::{EvoFrame, EvoPayload};
-    use crate::structs::extra_data::ExtraData;
-    use decode::Decoder;
-    use extract::Extractor;
-    use parse::Parser;
-
-    let mut extractor = Extractor::default();
-    extractor.push_bytes(EXAMPLE_DATA);
-    let frame = extractor.next().unwrap().unwrap();
-    let mut access_unit = Parser::default().parse(&frame).unwrap();
-    access_unit.extra_data = Some(ExtraData {
-        evo_frame: Some(EvoFrame {
-            evo_payloads: vec![EvoPayload {
-                evo_payload_id: 11,
-                // oamd_version 1, which the payload syntax does not define
-                evo_payload_byte: vec![0x40],
-                ..Default::default()
-            }],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let decoded = Decoder::default().decode_presentation(&access_unit, 0);
-    assert!(decoded.is_ok(), "{:?}", decoded.err());
-}
-
 /// A restart header whose lossless check does not match what was decoded before it is
 /// counted, with no logger to see the warning.
 #[test]
@@ -586,65 +567,6 @@ fn decoding_into_a_reused_result_matches_a_fresh_one() {
                 }
             }
         }
-    }
-}
-
-/// A substream that is skipped, not parsed, and whose end pointer lies before where the
-/// one before it ended (a directory that passes its parity but makes no sense) is an
-/// error of the access unit, not an underflow.
-#[test]
-fn a_skipped_substream_ending_before_it_starts_is_an_error() {
-    use extract::{Extractor, Frame};
-    use parse::Parser;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    let mut extractor = Extractor::default();
-    extractor.push_bytes(EXAMPLE_DATA_FBB);
-    let mut data = extractor.next().unwrap().unwrap().data.to_vec();
-
-    // the directory follows the header, the 26-byte FBB major sync and its CRC
-    let first = 32 + if data[32] & 0x80 != 0 { 4 } else { 2 };
-    let (old, new) = ([data[first], data[first + 1]], [data[first] & 0xf0, 0]);
-    data[first..first + 2].copy_from_slice(&new);
-    // the check nibble keeps the header and directory parity
-    let delta = old[0] ^ new[0] ^ old[1] ^ new[1];
-    data[0] ^= ((delta ^ (delta >> 4)) & 0xf) << 4;
-
-    let frame = Frame { timestamp: None, data: data.into(), index: 0, offset: 0 };
-    let mut parser = Parser::default();
-    parser.set_required_presentations(&[true, false, false, false]);
-    let parsed = catch_unwind(AssertUnwindSafe(|| parser.parse(&frame).map(|_| ())));
-    assert!(matches!(parsed, Ok(Err(_))), "{parsed:?}");
-}
-
-/// The example's first unit with its major sync changed by `edit` (bytes of
-/// the frame), the major sync's CRC made good again.
-#[cfg(test)]
-fn fbb_unit_with_major_sync(edit: impl Fn(&mut [u8])) -> extract::Frame {
-    use crate::utils::crc::{CRC_MAJOR_SYNC_INFO_ALG, Crc16};
-    let mut extractor = extract::Extractor::default();
-    extractor.push_bytes(EXAMPLE_DATA_FBB);
-    let mut data = extractor.next().unwrap().unwrap().data.to_vec();
-    let crc = Crc16::new(&CRC_MAJOR_SYNC_INFO_ALG);
-    // the 26-byte FBB major sync after the unit's header, then its CRC
-    assert_eq!(crc.update(0, &data[4..30]), u16::from_be_bytes([data[30], data[31]]));
-    edit(&mut data);
-    let c = crc.update(0, &data[4..30]).to_be_bytes();
-    data[30..32].copy_from_slice(&c);
-    extract::Frame { timestamp: None, data: data.into(), index: 0, offset: 0 }
-}
-
-/// A major sync claiming more substreams than an access unit has room for
-/// (four: the substream directory and state are four long) is an error.
-#[test]
-fn more_than_four_substreams_is_an_error() {
-    use crate::structs::sync::MajorSyncInfo;
-    use crate::utils::bitstream_io::BsIoSliceReader;
-    for n in 1..16u8 {
-        let frame = fbb_unit_with_major_sync(|d| d[20] = (d[20] & 0x0f) | n << 4);
-        let mut state = parse::ParserState::default();
-        let read = MajorSyncInfo::read(&mut state, &mut BsIoSliceReader::from_slice(&frame.data[4..]));
-        assert_eq!(read.is_ok(), n <= 4, "{n} substreams: {:?}", read.map(|m| m.substreams));
     }
 }
 

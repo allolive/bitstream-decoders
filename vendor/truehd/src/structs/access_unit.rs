@@ -19,7 +19,7 @@ use crate::utils::fifo::{ACCUMULATORS, Accumulator, FifoContribution, SUBSTREAMS
 use crate::utils::perf::Timer;
 
 /// The one FBB `fbb_channel_assignment` whose decoded channel order has been measured.
-pub(crate) const MEASURED_ARRANGEMENT_SURROUND_FIRST: u8 = 20;
+const MEASURED_ARRANGEMENT_SURROUND_FIRST: u8 = 20;
 
 /// A parsed access unit containing structured audio data and metadata.
 ///
@@ -66,6 +66,10 @@ pub struct AccessUnit {
 
     /// Indicates if this access unit is at a valid branch point.
     pub has_valid_branch: bool,
+
+    /// Indicates that the parser restarts the stream at this access unit: at a branch
+    /// point the buffer-model conditions reject, or where `substream_info` changes.
+    pub has_invalid_branch: bool,
 }
 
 impl AccessUnit {
@@ -98,6 +102,7 @@ impl AccessUnit {
 
         if !state.has_parsed_au {
             state.first_input_timing = au.input_timing as usize;
+            state.first_total_access_unit_length = state.total_access_unit_length;
         }
 
         {
@@ -180,9 +185,9 @@ impl AccessUnit {
         };
 
         let directories = Timer::start();
-        for i in 0..substreams {
+        for (i, directory) in au.substream_directory[..substreams].iter_mut().enumerate() {
             state.substream_index = i;
-            au.substream_directory[i] = SubstreamDirectory::read(state, reader)?;
+            *directory = SubstreamDirectory::read(state, reader)?;
         }
         directories.record(&mut state.perf.substream_directories);
 
@@ -205,7 +210,7 @@ impl AccessUnit {
         state.au_output_timing = None;
 
         let segments = Timer::start();
-        for i in 0..substreams {
+        for (i, segment) in au.substream_segment[..substreams].iter_mut().enumerate() {
             state.substream_index = i;
 
             if state.substream_mask >> i & 1 == 0 {
@@ -226,7 +231,7 @@ impl AccessUnit {
                 trace!("Skipping substream {i} segment of length {offset}");
                 continue;
             }
-            au.substream_segment[i] = SubstreamSegment::read(state, reader)?;
+            *segment = SubstreamSegment::read(state, reader)?;
             state.has_parsed_substream = true;
         }
         segments.record(&mut state.perf.substream_segments);
@@ -245,6 +250,7 @@ impl AccessUnit {
         }
 
         state.has_parsed_au = true;
+        au.has_invalid_branch = state.segment_start;
         state.segment_start = false;
         access_unit.record(&mut state.perf.access_unit_total);
 
@@ -597,7 +603,8 @@ impl AccessUnit {
         if !state.variable_rate {
             let data_rate_16x =
                 (state.unwrapped_input_timing - state.first_input_timing) * state.peak_data_rate;
-            let total_length_16x = state.total_access_unit_length << 8;
+            let total_length_16x =
+                (state.total_access_unit_length - state.first_total_access_unit_length) << 8;
             if data_rate_16x.abs_diff(total_length_16x) >= 0x100 {
                 log_or_err!(
                     state,
@@ -615,6 +622,7 @@ impl AccessUnit {
 
     pub fn update_decoder_state(&self, state: &mut DecoderState) -> Result<()> {
         state.has_valid_branch = self.has_valid_branch;
+        state.has_invalid_branch = self.has_invalid_branch;
         if let Some(major_sync_info) = &self.major_sync_info {
             major_sync_info.update_decoder_state(state)?;
         } else if !state.valid {

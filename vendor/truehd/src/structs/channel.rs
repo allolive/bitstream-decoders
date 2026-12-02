@@ -1,5 +1,3 @@
-// Modified 2026-10 by the bitstream-decoders contributors: see VENDORED.md.
-
 //! Channel configuration and parameter structures.
 //!
 //! Contains channel assignments, filter coefficients, and audio
@@ -13,6 +11,7 @@ use crate::log_or_err;
 use crate::process::decode::DecoderState;
 use crate::process::parse::ParserState;
 use crate::structs::filter::{CoeffType, FilterCoeffs};
+use crate::structs::oamd::BedAssignment;
 use crate::structs::restart_header::GuardsField;
 use crate::structs::sync::MAJOR_SYNC_FBB;
 use crate::utils::bitstream_io::BsIoSliceReader;
@@ -39,13 +38,35 @@ pub struct ExtraChannelMeaning {
 }
 
 impl ExtraChannelMeaning {
+    /// Whether the 16-channel presentation carries dynamic objects, which come with
+    /// object audio metadata.
+    pub fn carries_objects(&self) -> bool {
+        self.dyn_object_only || self.sixteench_content_description & 4 != 0
+    }
+
+    /// The bed of the 16-channel presentation, as object audio metadata names it.
+    pub fn bed_assignment(&self) -> BedAssignment {
+        if self.dyn_object_only {
+            if self.lfe_present {
+                BedAssignment::with_lfe_only()
+            } else {
+                BedAssignment::default()
+            }
+        } else if self.sixteench_content_description & 1 == 0 {
+            BedAssignment::default()
+        } else if self.lfe_only {
+            BedAssignment::with_lfe_only()
+        } else {
+            BedAssignment::from_std(self.sixteench_channel_assignment)
+        }
+    }
+
     fn read(state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<Self> {
-        let start = reader.position()?;
+        let mut end_pos = reader.position()?;
 
         let extra_channel_meaning_length = reader.get_n(4)?;
 
-        let length = (extra_channel_meaning_length as u64 + 1) << 4;
-        let end_pos = start + length;
+        end_pos += (extra_channel_meaning_length as u64 + 1) << 4;
 
         let mut ecm = ExtraChannelMeaning {
             extra_channel_meaning_length,
@@ -85,14 +106,12 @@ impl ExtraChannelMeaning {
                     ecm.sixteench_dynamic_object_count = reader.get_n(5)?;
                 }
             }
-
-            let pos = reader.position()?;
-            let Some(rest) = end_pos.checked_sub(pos) else {
-                bail!(SyncError::ExtraChannelMeaningOverrun { read: pos - start, length });
-            };
-
-            reader.seek(rest as i64)?;
         }
+
+        // The block is as long as it declares, whether its fields are read, fall short
+        // of that or run past it.
+        let pos = reader.position()?;
+        reader.seek(end_pos as i64 - pos as i64)?;
 
         Ok(ecm)
     }
@@ -455,6 +474,36 @@ pub enum ChannelLabel {
 }
 
 impl ChannelLabel {
+    /// The label as written in channel lists, such as `"Ls"`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::L => "L",
+            Self::R => "R",
+            Self::C => "C",
+            Self::LFE => "LFE",
+            Self::Ls => "Ls",
+            Self::Rs => "Rs",
+            Self::Tfl => "Tfl",
+            Self::Tfr => "Tfr",
+            Self::Tsl => "Tsl",
+            Self::Tsr => "Tsr",
+            Self::Tbl => "Tbl",
+            Self::Tbr => "Tbr",
+            Self::Lsc => "Lsc",
+            Self::Rsc => "Rsc",
+            Self::Lb => "Lb",
+            Self::Rb => "Rb",
+            Self::Cb => "Cb",
+            Self::Tc => "Tc",
+            Self::Lsd => "Lsd",
+            Self::Rsd => "Rsd",
+            Self::Lw => "Lw",
+            Self::Rw => "Rw",
+            Self::Tfc => "Tfc",
+            Self::LFE2 => "LFE2",
+        }
+    }
+
     pub fn from_sixch_channel(sixch_channel_assignment: u8) -> Result<Vec<Self>> {
         let mut labels = Vec::new();
 
@@ -561,6 +610,7 @@ impl Display for ChannelGroup {
 }
 
 impl ChannelGroup {
+    /// Reads `twoch_decoder_channel_modifier`.
     pub fn from_modifier(modifier: u8) -> Result<Self> {
         match modifier {
             0 => Ok(ChannelGroup::Stereo),
@@ -570,23 +620,49 @@ impl ChannelGroup {
             _ => bail!("Invalid channel group modifier: {}", modifier),
         }
     }
+
+    /// Reads `sixch_decoder_channel_modifier` or `eightch_decoder_channel_modifier` of a
+    /// two-channel presentation. Unlike the 2ch field, these have no mono code: `None` for 3,
+    /// which is reserved.
+    pub fn from_multichannel_modifier(modifier: u8) -> Option<Self> {
+        match modifier {
+            0 => Some(ChannelGroup::Stereo),
+            1 => Some(ChannelGroup::LtRt),
+            2 => Some(ChannelGroup::LbinRbin),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
-mod extra_channel_meaning_tests {
+mod tests {
     use super::*;
 
-    /// Fields that run past extra_channel_meaning_length (here 16 bits, the
-    /// shortest, for 25 bits of fields) are an error, not a seek backwards
-    /// into them (or a subtraction that overflows).
     #[test]
-    fn fields_past_the_declared_length_are_an_error() {
-        // length 0; dialogue norm, mix level, channel count; not object-only; no content
-        let data = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let mut state = ParserState { substream_info: 0x80, ..Default::default() };
-        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ExtraChannelMeaning::read(&mut state, &mut BsIoSliceReader::from_slice(&data)).map(|_| ())
-        }));
-        assert!(matches!(read, Ok(Err(_))), "{read:?}");
+    fn extra_channel_meaning_is_skipped_whole_without_an_object_presentation() {
+        // A block of two words, in a stream whose substream_info declares no
+        // 16-channel presentation to read its fields for.
+        let data = [0x10, 0, 0, 0];
+        let reader = &mut BsIoSliceReader::from_slice(&data);
+
+        ExtraChannelMeaning::read(&mut ParserState::default(), reader).unwrap();
+
+        assert_eq!(reader.position().unwrap(), 32);
+    }
+
+    #[test]
+    fn extra_channel_meaning_ends_where_it_declares_when_its_fields_run_on() {
+        // A block of one word whose content description asks for a channel
+        // assignment, which ends 39 bits in.
+        let data = [0, 0, 0, 0x80, 0, 0];
+        let reader = &mut BsIoSliceReader::from_slice(&data);
+        let mut state = ParserState {
+            substream_info: 0x80,
+            ..Default::default()
+        };
+
+        ExtraChannelMeaning::read(&mut state, reader).unwrap();
+
+        assert_eq!(reader.position().unwrap(), 16);
     }
 }

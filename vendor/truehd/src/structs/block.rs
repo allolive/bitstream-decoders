@@ -44,15 +44,14 @@ pub struct BlockHeader {
 ///
 /// Contains 8-160 samples per channel with optional restart header,
 /// block header, and compressed audio data.
-///
-/// `bypassed_lsb` and `block_data` hold the block's samples only, a row
-/// each: what is not read is zero, as in a whole 160-row buffer.
 #[derive(Debug, Default)]
 pub struct Block {
     pub restart_header: Option<RestartHeader>,
     pub block_header: Option<BlockHeader>,
     pub block_data_bits: Option<u16>,
+    /// One row per sample of the block (`block_size` rows).
     pub bypassed_lsb: Vec<[i32; 16]>,
+    /// One row per sample of the block (`block_size` rows).
     pub block_data: Vec<[i32; 16]>,
     pub block_header_crc: u8,
 }
@@ -86,7 +85,10 @@ impl BlockHeader {
                         actual: block_size
                     });
                 } else if block_size & 7 != 0 {
-                    warn!("Block size {block_size} is not a multiple of 8")
+                    warn!(
+                        code = "block.block_size_not_multiple_of_8";
+                        "Block size {block_size} is not a multiple of 8"
+                    )
                 }
 
                 bh.block_size = Some(block_size);
@@ -135,10 +137,11 @@ impl BlockHeader {
             }
         }
 
-        for chi in restart.min_chan..=restart.max_chan {
+        let channels = restart.min_chan..=restart.max_chan;
+        for (chi, params) in channels.clone().zip(&mut bh.channel_params[channels]) {
             // params_for_this_chan
             if reader.get()? {
-                bh.channel_params[chi] = Some(ChannelParams::read(state, reader, chi)?);
+                *params = Some(ChannelParams::read(state, reader, chi)?);
             }
         }
 
@@ -381,6 +384,9 @@ impl Block {
 
         header_setup.record(&mut state.perf.block_header_setup);
 
+        // Sized to the block rather than to the 160-sample maximum: a block is usually 40
+        // samples, and the arrays are copied into the decoder for every block of every
+        // substream. Their rows come from blocks done with (`spare_rows`), not made anew.
         // (rows past 160 are not read: they fail where they would have)
         let mut rows = || {
             let mut v = state.spare_rows.pop().unwrap_or_default();
@@ -496,6 +502,7 @@ impl Block {
 
                     if chi == min_chan && huff_size + bypassed_lsb_bits > 32 {
                         warn!(
+                            code = "block.lsb_and_huffman_bits_exceed_32";
                             "Channel {chi}: LSB + Huffman bits ({}) exceed 32-bit limit",
                             huff_size + bypassed_lsb_bits
                         )
@@ -553,17 +560,16 @@ impl Block {
             block_header.update_decoder_state(state)?;
         }
 
-        // the block's rows, and zeros over what the last block put beyond them:
-        // the state's buffers as a copy of a whole zero-padded block leaves them
         let ss_state = state.substream_state_mut()?;
-        let n = self.block_data.len();
-        ss_state.block_data[..n].copy_from_slice(&self.block_data);
-        ss_state.bypassed_lsb[..n].copy_from_slice(&self.bypassed_lsb);
-        if ss_state.block_rows > n {
-            ss_state.block_data[n..ss_state.block_rows].fill([0; 16]);
-            ss_state.bypassed_lsb[n..ss_state.block_rows].fill([0; 16]);
+        let rows = self.block_data.len();
+        ss_state.bypassed_lsb[..rows].copy_from_slice(&self.bypassed_lsb);
+        ss_state.block_data[..rows].copy_from_slice(&self.block_data);
+        // Rows past this block keep what a full 160-row copy of a zero-padded block left there.
+        if ss_state.block_rows > rows {
+            ss_state.bypassed_lsb[rows..ss_state.block_rows].fill([0; 16]);
+            ss_state.block_data[rows..ss_state.block_rows].fill([0; 16]);
         }
-        ss_state.block_rows = n;
+        ss_state.block_rows = rows;
 
         Ok(())
     }

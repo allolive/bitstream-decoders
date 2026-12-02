@@ -189,36 +189,39 @@ impl ExtraData {
             // says so, and the whole payload is then padding. There is no
             // frame from it: it skips its digest check and writes nothing to its Evolution
             // sink. Reading one anyway would invent a frame out of the padding.
-            //
-            // A frame that does not read, or reads past its length, is the frame's loss
-            // alone: what follows it is read from where its length ends.
-            let (evo_frame, actual_evo_frame_bits) = if extra_data.evo_frame_byte_length == 0 {
-                (None, 0)
+            let room = extra_data_bits - 24;
+            let evo_frame = if extra_data.evo_frame_byte_length == 0 {
+                None
             } else {
                 let start_pos = reader.position()?;
-                let declared = (extra_data.evo_frame_byte_length as u64) << 3;
-                match EvoFrame::read(reader) {
-                    Ok(evo_frame) if reader.position()? - start_pos <= declared => {
-                        let bits = (reader.position()? - start_pos) as usize;
-                        (Some(evo_frame), bits)
-                    }
-                    _ => {
-                        let pos = reader.position()?;
-                        reader.seek((start_pos + declared) as i64 - pos as i64)?;
-                        log_or_err!(
-                            state,
-                            log::Level::Warn,
-                            anyhow!(ExtraDataError::EvoFrameUnreadable(
-                                extra_data.evo_frame_byte_length
-                            )),
-                            reader
-                        );
-                        (None, declared as usize)
-                    }
+                // Nothing bounds the frame reader but the access unit, so an end of
+                // input here is a frame that ran past everything after it.
+                let evo_frame = EvoFrame::read(reader)
+                    .ok()
+                    .zip(reader.position().ok())
+                    .map(|(frame, end_pos)| (frame, (end_pos - start_pos) as usize))
+                    .filter(|&(_, bits)| bits <= room);
+
+                if evo_frame.is_none() {
+                    log_or_err!(
+                        state,
+                        log::Level::Warn,
+                        anyhow!(ExtraDataError::EvoFrameOverrun {
+                            extra_len: extra_data.extra_data_length
+                        }),
+                        reader
+                    );
+
+                    // Neither the frame nor the parity byte can be trusted.
+                    return Ok(extra_data);
                 }
+
+                evo_frame
             };
 
-            for _ in 0..(extra_data_bits - 24 - actual_evo_frame_bits) {
+            let padding_bits = room - evo_frame.as_ref().map_or(0, |(_, bits)| *bits);
+
+            for _ in 0..padding_bits {
                 if reader.get()? {
                     log_or_err!(
                         state,
@@ -229,7 +232,7 @@ impl ExtraData {
                 }
             }
 
-            evo_frame
+            evo_frame.map(|(frame, _)| frame)
         };
 
         // The fold covers the evolution header, the frame and its padding. Both
@@ -291,7 +294,7 @@ impl ExtraData {
     /// [`evo_hmac_message`]: Self::evo_hmac_message
     #[cfg(feature = "evo-protection")]
     pub fn verify_evo_protection(&self, access_unit: &[u8], key: &[u8]) -> EvoProtectionStatus {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
 
         let Some(evo_frame) = self.evo_frame.as_ref() else {
             return EvoProtectionStatus::Absent;
@@ -359,9 +362,7 @@ impl ExtraData {
 
 #[cfg(test)]
 mod tests {
-    use super::ExtraData;
-    use crate::process::parse::ParserState;
-    use crate::utils::bitstream_io::BsIoSliceReader;
+    use super::*;
 
     fn push(bits: &mut Vec<bool>, n: usize, value: u32) {
         bits.extend((0..n).rev().map(|i| (value >> i) & 1 == 1));
@@ -371,42 +372,6 @@ mod tests {
         bits.chunks(8)
             .map(|b| b.iter().enumerate().fold(0, |a, (i, &on)| a | ((on as u8) << (7 - i))))
             .collect()
-    }
-
-    /// An Evolution frame whose payload declares more bytes than the frame has costs the
-    /// frame, not the access unit: what follows it is read from where the frame's own
-    /// length ends.
-    #[test]
-    fn an_evolution_frame_that_does_not_read_is_dropped_not_fatal() {
-        let mut bits = Vec::new();
-        push(&mut bits, 4, 0); // header_check_nibble
-        push(&mut bits, 12, 4); // extra_data_length: 64 bits after these 16
-        push(&mut bits, 4, 0); // evo_frame_reserved
-        push(&mut bits, 12, 5); // evo_frame_byte_length
-        push(&mut bits, 2, 0); // evo_version
-        push(&mut bits, 3, 0); // key_id
-        push(&mut bits, 5, 11); // evo_payload_id
-        push(&mut bits, 4, 0); // no smploffst, duration, groupid, codedcdata
-        push(&mut bits, 1, 0); // discard_unknown_payload clear
-        push(&mut bits, 1, 0); // payload_frame_aligned
-        push(&mut bits, 8, 0xff); // evo_payload_size, far past the frame
-        push(&mut bits, 1, 1);
-        push(&mut bits, 8, 0xff);
-        push(&mut bits, 1, 0);
-        push(&mut bits, 6, 0); // the rest of the five bytes
-        push(&mut bits, 8, 0); // extra_data_parity
-        assert_eq!(bits.len(), 80);
-
-        let mut state = ParserState::default();
-        state.flags = 0x1000;
-        state.au_start_pos = 0;
-        state.access_unit_length = 5;
-        let data = bytes(&bits);
-        let mut reader = BsIoSliceReader::from_slice(&data);
-
-        let extra_data = ExtraData::read(&mut state, &mut reader).expect("the access unit reads");
-        assert!(extra_data.evo_frame.is_none());
-        assert_eq!(reader.position().unwrap(), 80);
     }
 
     /// A parity that does not match is told, on the block and in the parser's count,
@@ -440,5 +405,26 @@ mod tests {
             assert_eq!(state.extra_data_parity_failures, !ok as u64);
             assert!(ok || state.nonfatal_checks > 0);
         }
+    }
+
+    #[test]
+    fn an_evo_frame_longer_than_extra_data_is_reported() {
+        // extra_data_length 3 and evo_frame_byte_length 1, then a frame whose one
+        // payload declares three bytes. The access unit ends where extra_data does.
+        let data = [0xC0, 0x03, 0x00, 0x01, 0x00, 0x42, 0x06, 0x00];
+        let mut state = ParserState {
+            flags: 0x1000,
+            fail_level: log::Level::Warn,
+            access_unit_length: data.len() / 2,
+            ..Default::default()
+        };
+        let reader = &mut BsIoSliceReader::from_slice(&data);
+
+        let error = ExtraData::read(&mut state, reader).unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ExtraDataError::EvoFrameOverrun { extra_len: 3 })
+        ));
     }
 }

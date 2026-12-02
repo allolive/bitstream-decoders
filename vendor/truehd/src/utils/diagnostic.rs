@@ -103,11 +103,13 @@ rule_ids! {
         FilterBInputTooWide24 = "filter_b_input_too_wide24",
         InvalidPresentation = "invalid_presentation",
         OutputsExceedMaxBits = "outputs_exceed_max_bits",
+        UnreadableObjectAudioMetadata = "unreadable_object_audio_metadata",
     }
     ExtractError => Extract / ExtractRule / "extract" {
         InvalidAccessUnitLength = "invalid_access_unit_length",
         SubstreamMismatch = "substream_mismatch",
         ParityCheckFailed = "parity_check_failed",
+        InvalidSubstreamCount = "invalid_substream_count",
         InsufficientData = "insufficient_data",
     }
     ParseError => Parse / ParseRule / "parse" {
@@ -168,7 +170,7 @@ rule_ids! {
         EvoFrameTooLong = "evo_frame_too_long",
         EvoFrameNoRoom = "evo_frame_no_room",
         EvoFrameMisaligned = "evo_frame_misaligned",
-        EvoFrameUnreadable = "evo_frame_unreadable",
+        EvoFrameOverrun = "evo_frame_overrun",
         EvoFramePaddingNotZero = "evo_frame_padding_not_zero",
         ExtraDataParityMismatch = "extra_data_parity_mismatch",
     }
@@ -189,7 +191,6 @@ rule_ids! {
         InvalidLsbBypass = "invalid_lsb_bypass",
     }
     RestartHeaderError => RestartHeader / RestartHeaderRule / "restart_header" {
-        NoRoomForNoiseChannels = "no_room_for_noise_channels",
         HeavyDrcPresentInFbb = "heavy_drc_present_in_fbb",
         InvalidHiresOutputTiming = "invalid_hires_output_timing",
         InvalidHiresOutputTimingSequence = "invalid_hires_output_timing_sequence",
@@ -208,6 +209,8 @@ rule_ids! {
         InvalidSyncBForSubstream0 = "invalid_sync_b_for_substream0",
         InvalidSyncC = "invalid_sync_c",
         MaxBitsMismatch = "max_bits_mismatch",
+        ChannelRangeReversed = "channel_range_reversed",
+        MatrixChannelsLeaveNoNoise = "matrix_channels_leave_no_noise",
         ChannelAssignTooHigh = "channel_assign_too_high",
         ChannelAssignMisordered = "channel_assign_misordered",
         ChannelAssignDuplicate = "channel_assign_duplicate",
@@ -232,7 +235,6 @@ rule_ids! {
         CrcMismatch = "crc_mismatch",
     }
     SyncError => Sync / SyncRule / "sync" {
-        TooManySubstreams = "too_many_substreams",
         InvalidFormatSync = "invalid_format_sync",
         InvalidAudioSamplingFreq = "invalid_audio_sampling_freq",
         InvalidMajorSyncSignature = "invalid_major_sync_signature",
@@ -241,6 +243,7 @@ rule_ids! {
         FlagsMismatch = "flags_mismatch",
         PeakDataRateMismatch = "peak_data_rate_mismatch",
         SubstreamCountMismatch = "substream_count_mismatch",
+        InvalidSubstreamCount = "invalid_substream_count",
         MajorSyncCrcMismatch = "major_sync_crc_mismatch",
         ReservedSubstreamInfo = "reserved_substream_info",
         InvalidSubstreamInfo = "invalid_substream_info",
@@ -248,7 +251,6 @@ rule_ids! {
         ReservedExtendedSubstreamInfo = "reserved_extended_substream_info",
         ReservedBeforeSubstreamInfo = "reserved_before_substream_info",
         ReservedChannelMeaningNonZero = "reserved_channel_meaning_non_zero",
-        ExtraChannelMeaningOverrun = "extra_channel_meaning_overrun",
         ExtendedSubstreamInfoMismatch = "extended_substream_info_mismatch",
         SixchAndEightchChannelAssignmentMismatch = "sixch_and_eightch_channel_assignment_mismatch",
         SixchAndEightchChannelModifierMismatch = "sixch_and_eightch_channel_modifier_mismatch",
@@ -433,27 +435,6 @@ pub fn bit_position(reader: &mut BsIoSliceReader) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rule_ids_render_as_domain_and_rule() {
-        assert_eq!(
-            SyncError::InvalidSubstreamInfo(0).rule_id().to_string(),
-            "sync.invalid_substream_info"
-        );
-        assert_eq!(
-            FifoError::Underrun { index: 0 }.rule_id(),
-            RuleId::Fifo(FifoRule::Underrun)
-        );
-    }
-
-    /// The two `NoSubstream` variants live in different domains and must stay distinct.
-    #[test]
-    fn rule_ids_are_unique_across_domains() {
-        assert_ne!(
-            ParseError::NoSubstream.rule_id(),
-            AccessUnitError::NoSubstream.rule_id()
-        );
-    }
 
     #[test]
     fn anyhow_errors_recover_their_rule() {

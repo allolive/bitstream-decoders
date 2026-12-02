@@ -311,7 +311,7 @@ mod tests {
                 }
                 let (a, b) = (d.decode(false), fresh.decode(false));
                 assert_eq!(a, b);
-                let pcm = |d: &Decoding| a.and_then(|p| d.out[p].as_ref().map(|o| o.pcm_data));
+                let pcm = |d: &Decoding| a.and_then(|p| d.out[p].as_ref().map(|o| o.pcm_data.clone()));
                 assert_eq!(pcm(&d), pcm(&fresh), "unit {n}");
                 n += 1;
             }

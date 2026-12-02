@@ -4,14 +4,14 @@ A low-level parser and decoder for Dolby TrueHD audio bitstreams, implemented in
 
 > ⚠️ **Experimental**: 
 > 
-> This crate is intended for internal or research use only.  
-> It is not designed for production or end-user playback systems.
+> This crate is designed for research and development purposes.  
+> It is not intended for production environments or consumer playback systems.
 
 ## Usage
 
 ```toml
 [dependencies]
-truehd = "0.7.2"
+truehd = "0.8.0"
 ```
 
 Requires Rust 1.88.0 or later.
@@ -21,10 +21,52 @@ Decoding runs in three stages: an `Extractor` finds frames in a byte stream, a
 units to PCM. See the [crate documentation](https://docs.rs/truehd) for a
 worked example.
 
+`process::stream::StreamDecoder` runs the three stages as one. It takes the
+stream in fragments of any size and returns each decoded access unit with its
+sample position:
+
+```rust,no_run
+use truehd::process::stream::StreamDecoder;
+
+fn decode(input: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut decoder = StreamDecoder::for_presentation(3)?;
+    for chunk in input.chunks(4096) {
+        for frame in decoder.push_bytes(chunk)? {
+            for presentation in frame.presentations.iter() {
+                let decoded = presentation.decoded;
+                if decoded.is_duplicate {
+                    continue;
+                }
+                let pcm = &decoded.pcm_data[..decoded.sample_length];
+                println!("{} samples at {}", pcm.len(), presentation.position.absolute_sample);
+            }
+        }
+    }
+    decoder.finish()?;
+    Ok(())
+}
+```
+
+An error is final until `reset`, and a change of layout or sample rate starts a
+new epoch of the timeline.
+
 On damaged input, `Parser::reset_for_next_major_sync` and
 `Decoder::reset_for_next_major_sync` drop stream state so decoding can resume
 at the next major sync. Call both at the same point in the frame sequence, or
 the two stages will disagree about the stream.
+
+`process::describe::StreamDescription` says what a stream is without decoding
+it: the format and, for each presentation, its channels, layout and levels.
+`from_bytes` reads it from the first bytes of a stream:
+
+```rust,no_run
+use truehd::process::describe::StreamDescription;
+
+fn atmos(head: &[u8]) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(StreamDescription::from_bytes(head)?
+        .is_some_and(|stream| stream.has_object_presentation))
+}
+```
 
 ## Development Status
 
@@ -60,4 +102,4 @@ the two stages will disagree about the stream.
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.

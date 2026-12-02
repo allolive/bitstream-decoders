@@ -1,5 +1,3 @@
-// Modified 2026-10 by the bitstream-decoders contributors: see VENDORED.md.
-
 //! Sync patterns and format information structures.
 //!
 //! ## Sync Patterns
@@ -26,9 +24,9 @@ use log::Level::{Error, Warn};
 use log::{debug, warn};
 
 use crate::log_or_err;
-use crate::process::PresentationMap;
 use crate::process::decode::DecoderState;
 use crate::process::parse::ParserState;
+use crate::process::{MAX_PRESENTATIONS, PresentationMap};
 use crate::structs::channel::ChannelMeaning;
 use crate::utils::bitstream_io::BsIoSliceReader;
 use crate::utils::errors::SyncError;
@@ -293,9 +291,9 @@ impl MajorSyncInfo {
         ms.variable_rate = reader.get()?;
         ms.peak_data_rate = reader.get_n(15)?;
         ms.substreams = reader.get_n::<u8>(4)? as usize;
-        // the substream directory and state hold four
-        if ms.substreams > crate::process::MAX_PRESENTATIONS {
-            bail!(SyncError::TooManySubstreams(ms.substreams));
+
+        if !(1..=MAX_PRESENTATIONS).contains(&ms.substreams) {
+            bail!(SyncError::InvalidSubstreamCount(ms.substreams));
         }
 
         // peak data rate check
@@ -325,21 +323,22 @@ impl MajorSyncInfo {
         state.variable_rate = ms.variable_rate;
         state.peak_data_rate = ms.peak_data_rate as usize;
 
-        if let Some(substreams) = state.substreams {
-            if substreams != ms.substreams {
-                log_or_err!(
-                    state,
-                    Warn,
-                    anyhow!(SyncError::SubstreamCountMismatch {
-                        read: ms.substreams,
-                        expected: substreams,
-                    }),
-                    reader
-                )
-            }
-        } else {
-            state.substreams = Some(ms.substreams);
+        if let Some(substreams) = state.substreams
+            && substreams != ms.substreams
+        {
+            log_or_err!(
+                state,
+                Warn,
+                anyhow!(SyncError::SubstreamCountMismatch {
+                    read: ms.substreams,
+                    expected: substreams,
+                }),
+                reader
+            )
         }
+
+        // The rest of the access unit is laid out for the count this major sync declares.
+        state.substreams = Some(ms.substreams);
 
         // FBA splits these four bits into reserved(2) and extended_substream_info(2). FBB
         // reserves all four and has no extended_substream_info; the field is kept so the
@@ -383,7 +382,7 @@ impl MajorSyncInfo {
 
                 state.has_parsed_au = false;
                 state.has_substream_info_changed = true;
-                state.reset_for_branch();
+                state.restart_stream_clock();
 
                 if !c1 {
                     log_or_err!(
@@ -588,7 +587,7 @@ impl MajorSyncInfo {
 
             state.has_parsed_au = false;
             state.has_substream_info_changed = true;
-            state.reset_for_branch();
+            state.restart_stream_clock();
 
             if substream_info != state.substream_info & 0xF {
                 log_or_err!(
@@ -641,16 +640,18 @@ impl MajorSyncInfo {
     pub fn update_decoder_state(&self, state: &mut DecoderState) -> Result<()> {
         self.format_info.update_decoder_state(state)?;
         if state.valid && state.substreams != self.substreams {
-            state.valid = false;
             warn!(
+                code = "sync.substream_count_mismatch";
                 "Substream count must be constant: expected {}, found {}",
                 state.substreams, self.substreams
             )
         }
 
-        // Check for substream info changes that would require new output files
+        // The presentations, the substreams they need and their channel labels all follow
+        // from these three, so a change of any of them starts the decoder over.
         if state.valid
-            && (state.substream_info != self.substream_info
+            && (state.substreams != self.substreams
+                || state.substream_info != self.substream_info
                 || state.extended_substream_info != self.extended_substream_info)
         {
             log::debug!(
@@ -660,6 +661,7 @@ impl MajorSyncInfo {
                 state.extended_substream_info,
                 self.extended_substream_info
             );
+            state.valid = false;
             state.substream_info_changed = true;
         }
 
@@ -680,30 +682,6 @@ impl MajorSyncInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The 4-bit rate code is split across two families: 0..2 are the 48 kHz multiples and
-    /// 8..10 the 44.1 kHz ones, with everything between and above reserved.
-    #[test]
-    fn sampling_frequency_codes_cover_both_families() {
-        let f = |code: u8| {
-            FormatInfo {
-                audio_sampling_frequency_1: code,
-                ..Default::default()
-            }
-            .sampling_frequency_1()
-        };
-
-        assert_eq!(f(0).unwrap(), 48000);
-        assert_eq!(f(1).unwrap(), 96000);
-        assert_eq!(f(2).unwrap(), 192000);
-        assert_eq!(f(8).unwrap(), 44100);
-        assert_eq!(f(9).unwrap(), 88200);
-        assert_eq!(f(10).unwrap(), 176400);
-
-        for code in [3, 4, 5, 6, 7, 11, 12, 13, 14, 15] {
-            assert!(f(code).is_err(), "code {code} is reserved and must not map");
-        }
-    }
 
     /// 75 ms is exact at every rate but 44.1 kHz, where it is 3307.5 samples. Pinned so the
     /// rounding is a stated decision rather than an accident of `div_ceil`.

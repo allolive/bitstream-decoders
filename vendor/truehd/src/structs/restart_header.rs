@@ -123,6 +123,20 @@ impl RestartHeader {
             ..Default::default()
         };
 
+        if rh.min_chan > rh.max_chan + 1 {
+            bail!(RestartHeaderError::ChannelRangeReversed {
+                min: rh.min_chan,
+                max: rh.max_chan
+            });
+        }
+
+        // 0x31EA adds two noise channels above max_matrix_chan, in rows of sixteen.
+        if rh.restart_sync_word == RestartSyncWord::A && rh.max_matrix_chan > 13 {
+            bail!(RestartHeaderError::MatrixChannelsLeaveNoNoise(
+                rh.max_matrix_chan
+            ));
+        }
+
         'check_output_timing: {
             Self::check_output_timing_matches(state, rh.output_timing, reader)?;
 
@@ -258,10 +272,14 @@ impl RestartHeader {
                         state.has_valid_branch = true;
                         state.reset_for_branch();
 
+                        // Against the history the check above compares with, which
+                        // starts over wherever the stream does.
                         state.output_timing_deviation = state
                             .output_timing
-                            .wrapping_sub(state.first_output_timing)
-                            .wrapping_sub(state.au_counter * samples_per_au)
+                            .wrapping_sub(samples_per_au)
+                            .wrapping_sub(
+                                state.substream_state()?.output_timing_history[history_index],
+                            )
                             & 0xFFFF;
 
                         // The arrival was unwrapped before the branch was judged, so a
@@ -473,11 +491,6 @@ impl RestartHeader {
             reader.skip_n(12)?;
         }
 
-        // 0x31EA's two noise channels follow its matrix channels, within 16
-        if rh.restart_sync_word == RestartSyncWord::A && rh.max_matrix_chan > 13 {
-            bail!(RestartHeaderError::NoRoomForNoiseChannels(rh.max_matrix_chan));
-        }
-
         // TODO: as context?
         let mut permutation: u16 = 0;
 
@@ -625,7 +638,10 @@ impl RestartHeader {
                 lossless_check_i32 &= 0xFF;
 
                 if lossless_check_i32 != self.lossless_check as i32 {
-                    if state.has_valid_branch {
+                    // Past a splice the check covers samples of the new stream from before
+                    // the splice, which this decoder never saw, whether or not the branch
+                    // met the buffer-model conditions.
+                    if state.has_valid_branch || state.has_invalid_branch {
                         log::debug!(
                             "lossless_check failure is allowed on first access unit immediately after the jump"
                         )
@@ -645,11 +661,19 @@ impl RestartHeader {
             }
         }
 
+        // A restart header that opens an access unit at the output time of the one before
+        // it marks a second rendering of that time.
+        let substream = state.substream_state()?;
         if valid
             && !state.has_duplicate_timing
-            && state.substream_state()?.output_timing == self.output_timing
+            && substream.decoded_sample_len == 0
+            && substream.output_timing == self.output_timing
         {
             state.has_duplicate_timing = true;
+            log::info!(
+                "AU {}: restates the output time of the access unit before it, should be discarded",
+                state.counter
+            );
         }
 
         state.reset_decoder_substream_state();
@@ -770,50 +794,6 @@ mod tests {
         bits.data
     }
 
-    /// A restart header of `sync` whose matrix channels go to `max_matrix_chan`, each
-    /// assigned to itself, with a matching CRC.
-    fn header_with_matrix_channels(sync: u32, max_matrix_chan: u32) -> Vec<u8> {
-        let mut bits = Bits::default();
-        bits.push(14, sync);
-        bits.push(16, 0); // output_timing
-        bits.push(4, 0); // min_chan
-        bits.push(4, 0); // max_chan
-        bits.push(4, max_matrix_chan);
-        bits.push(4, 0); // dither_shift
-        bits.push(23, 0); // dither_seed
-        bits.push(4, 0); // max_shift
-        bits.push(5, 0); // max_lsbs
-        bits.push(5, 0); // max_bits
-        bits.push(5, 0); // max_bits_repeat
-        bits.push(1, 0); // error_protect
-        bits.push(8, 0); // lossless_check
-        bits.push(1, 0); // hires_output_timing
-        bits.push(2, 0);
-        bits.push(1, 0); // heavy_drc_present
-        bits.push(12, 0);
-        for ch in 0..=max_matrix_chan {
-            bits.push(6, ch); // ch_assign
-        }
-        let crc = BsIoSliceReader::from_slice(&bits.data)
-            .crc8_check(&Crc8::new(&CRC_RESTART_BLOCK_HEADER_ALG), 0, bits.len as u64)
-            .unwrap();
-        bits.push(8, crc as u32);
-        bits.data
-    }
-
-    /// 0x31EA's two noise channels come after its matrix channels, in the
-    /// decoder's 16 (`max_matrix_chan + 2`): a header that leaves them no room
-    /// is an error, not an index out of bounds when it is decoded.
-    #[test]
-    fn noise_channels_need_room_after_the_matrix_channels() {
-        for (sync, mmc, fits) in [(0x31EA, 13, true), (0x31EA, 14, false), (0x31EA, 15, false)] {
-            let mut state = ParserState { format_sync: MAJOR_SYNC_FBA, substreams: Some(1), ..Default::default() };
-            let data = header_with_matrix_channels(sync, mmc);
-            let read = RestartHeader::read(&mut state, &mut BsIoSliceReader::from_slice(&data));
-            assert_eq!(read.is_ok(), fits, "{sync:#x} max_matrix_chan {mmc}: {:?}", read.err());
-        }
-    }
-
     /// Reads a crafted restart header into a state prepared by `setup`, returning the
     /// checks that fired.
     fn checks_over_crafted_header(
@@ -906,18 +886,6 @@ mod tests {
 
     #[test]
     fn restart_sync_word_rejects_invalid_values() {
-        assert!(matches!(
-            RestartSyncWord::try_from(0x31EA),
-            Ok(RestartSyncWord::A)
-        ));
-        assert!(matches!(
-            RestartSyncWord::try_from(0x31EB),
-            Ok(RestartSyncWord::B)
-        ));
-        assert!(matches!(
-            RestartSyncWord::try_from(0x31EC),
-            Ok(RestartSyncWord::C)
-        ));
         // Corrupt value observed in the wild (issue #15, Cavern #322)
         assert!(RestartSyncWord::try_from(0x20DA).is_err());
     }

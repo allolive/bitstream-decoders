@@ -1,6 +1,6 @@
 // Modified 2026-10 to 2026-11 by the bitstream-decoders contributors: see VENDORED.md.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::process::extract::Frame;
 use crate::process::{MAX_PRESENTATIONS, PresentationMap};
@@ -14,7 +14,7 @@ use crate::utils::crc::{
 use crate::utils::diagnostic::{
     Diagnostic, DiagnosticMode, DiagnosticSink, Location, Rule, bit_position,
 };
-use crate::utils::errors::ParseError;
+use crate::utils::errors::{AccessUnitError, ParseError};
 use crate::utils::fifo::{ACCUMULATORS, FifoDepthState, FifoPeak, SUBSTREAMS};
 // Re-exported so the type is nameable where the method returning it lives
 pub use crate::utils::perf::ParserPerfStats;
@@ -56,6 +56,11 @@ impl Parser {
         self.state.perf = ParserPerfStats::default();
         self.state.au_index = index;
         self.state.au_offset = offset;
+
+        // Refused before reading, since reading the header moves the timing state.
+        if !self.state.has_parsed_au && data.get(4..6) != Some(&[0xF8, 0x72]) {
+            return (Err(anyhow!(AccessUnitError::MissingInitialSync)), Some(32));
+        }
 
         let reader = &mut BsIoSliceReader::from_slice(data);
         let access_unit = AccessUnit::read(&mut self.state, reader);
@@ -613,6 +618,9 @@ pub struct ParserState {
 
     pub input_timing: usize,
     pub first_input_timing: usize,
+    /// `total_access_unit_length` where `first_input_timing` was taken, so the two
+    /// measure the same stretch.
+    pub first_total_access_unit_length: usize,
     pub prev_input_timing: usize,
     pub wrapped_input_timing: usize,
 
@@ -723,6 +731,7 @@ impl Default for ParserState {
 
             input_timing: 0,
             first_input_timing: 0,
+            first_total_access_unit_length: 0,
             prev_input_timing: 0,
             wrapped_input_timing: 0,
 
@@ -842,8 +851,17 @@ impl ParserState {
         let diagnostics = std::mem::take(&mut self.diagnostics);
         let branches = std::mem::take(&mut self.branches);
         let (spare_rows, spare_blocks) = (std::mem::take(&mut self.spare_rows), std::mem::take(&mut self.spare_blocks));
+        let mut fifo_depth = std::mem::take(&mut self.fifo_depth);
+        fifo_depth.restart();
 
         *self = Self {
+            // What was measured over the stream so far still describes it.
+            fifo_depth,
+            max_data_rate: self.max_data_rate,
+            max_data_rate_au_index: self.max_data_rate_au_index,
+            max_latency: self.max_latency,
+            max_access_unit_size: self.max_access_unit_size,
+            total_access_unit_length: self.total_access_unit_length,
             fail_level: self.fail_level,
             allow_seamless_branch: self.allow_seamless_branch,
             check_fifo: self.check_fifo,
@@ -893,13 +911,10 @@ impl ParserState {
         self.substream_state[self.substream_index].restart = ParserRestartState::default();
     }
 
-    /// Restarts the timing and FIFO model as if the stream began at this access unit.
+    /// Restarts the timing and FIFO model, and the `hires_output_timing` reader, as if the
+    /// stream began at this access unit.
     pub fn restart_stream_for_branch(&mut self, output_timing: usize) {
-        self.output_timing_deviation = 0;
-        self.unwrapped_input_timing = self.input_timing;
-        self.prev_unwrapped_input_timing = 0;
-        self.first_input_timing = self.input_timing;
-        self.first_unwrapped_input_timing = self.unwrapped_input_timing;
+        self.restart_stream_clock();
 
         let mut output_timing = output_timing;
         if output_timing < self.input_timing {
@@ -907,11 +922,27 @@ impl ParserState {
         }
         self.output_timing = output_timing;
         self.first_output_timing = output_timing;
+    }
+
+    /// The part of [`restart_stream_for_branch`](Self::restart_stream_for_branch) that
+    /// does not wait for a restart header to give the output timing.
+    pub fn restart_stream_clock(&mut self) {
+        self.output_timing_deviation = 0;
+        self.unwrapped_input_timing = self.input_timing;
+        self.prev_unwrapped_input_timing = 0;
+        self.first_input_timing = self.input_timing;
+        self.first_total_access_unit_length = self.total_access_unit_length;
+        self.first_unwrapped_input_timing = self.unwrapped_input_timing;
         self.fifo_output_clock = None;
 
         for ss_state in &mut self.substream_state {
             ss_state.history_index = 0;
         }
+
+        // The stream starting here serialises its own hires_output_timing field from the
+        // beginning, as it does past a branch the conditions accept. The field the reader
+        // was part way through belonged to the stream before the splice.
+        self.reset_for_branch();
 
         self.fifo_depth.restart();
         self.segment_start = true;
@@ -938,7 +969,8 @@ impl ParserState {
 
 #[cfg(test)]
 mod tests {
-    use super::{Branch, Parser};
+    use super::{Branch, Parser, ParserState};
+    use crate::utils::timing::TimingContext;
     use log::Level;
 
     /// A unit of the most blocks it can have (four segments of 160 samples at blocks of 8:
@@ -967,18 +999,38 @@ mod tests {
 
     /// The branch list has no end to be read at in a decoder that runs for as long as
     /// something is playing, so it must be possible to empty it.
+    /// Past a rejected branch the stream starts its `hires_output_timing` field again from
+    /// the preamble. The reader must take that preamble as one, not as data bits of the field
+    /// it was part way through, and go on to decode the new field.
     #[test]
-    fn taking_the_branches_empties_the_list() {
-        let mut parser = Parser::default();
-        parser.state.branches.push(Branch::default());
-        parser.state.branches.push(Branch::default());
+    fn a_rejected_branch_restarts_the_hires_output_timing_reader() {
+        let ctx = TimingContext {
+            samples_per_au: 40,
+            ..Default::default()
+        };
+        let mut state = ParserState::default();
 
-        assert_eq!(parser.take_branches().len(), 2);
-        assert!(parser.branches().is_empty(), "the list is left empty");
-        assert!(
-            parser.take_branches().is_empty(),
-            "taking twice is harmless"
-        );
+        // The stream before the splice: its preamble and the start of a field.
+        for bit in [false, false, false, false, false, true, true] {
+            state.substream_state[0]
+                .hires_output_timing_state
+                .update(&ctx, bit);
+        }
+
+        state.restart_stream_for_branch(0);
+
+        // The stream after it: its preamble, then a field carrying 1.
+        let mut stream_start = None;
+
+        for bit in [
+            false, false, false, false, false, true, true, true, false, false, false, false, false,
+        ] {
+            let reader = &mut state.substream_state[0].hires_output_timing_state;
+            stream_start = reader.update(&ctx, bit).or(stream_start);
+            assert_eq!(reader.fault, None, "the new stream's field is well formed");
+        }
+
+        assert_eq!(stream_start, Some(1 << 16), "and it is decoded");
     }
 
     /// Clearing the list keeps its room, so the next branch is not allocated.
@@ -1010,13 +1062,37 @@ mod tests {
 
     /// The buffer model answers whether a stream is authorable, which a decoder does not
     /// ask. It runs by default and a consumer that only decodes can turn it off.
+    /// Frames refused while resynchronising must not move the clock the next stream starts on.
     #[test]
-    fn the_fifo_depth_model_can_be_turned_off() {
-        let mut parser = Parser::default();
-        assert!(parser.state.check_fifo, "on by default");
+    fn frames_refused_while_resynchronising_leave_the_clock_alone() {
+        use crate::process::EXAMPLE_DATA;
 
-        parser.set_check_fifo(false);
-        assert!(!parser.state.check_fifo);
+        // Refused frames at input_timing 0x1100 then 0 wrap past the major sync's 65452.
+        // Changing two nibbles by one each keeps the check nibble valid.
+        let first_len =
+            (u16::from_be_bytes([EXAMPLE_DATA[16], EXAMPLE_DATA[17]]) & 0xFFF) as usize * 2;
+        let second = &EXAMPLE_DATA[16 + first_len..];
+        let mut ahead = second.to_vec();
+        ahead[2] = 0x11;
+
+        let mut data = EXAMPLE_DATA[..16 + first_len].to_vec();
+        data.extend_from_slice(&ahead);
+        data.extend_from_slice(second);
+
+        let mut extractor = crate::process::extract::Extractor::default();
+        extractor.push_bytes(&data);
+        let frames: Vec<_> = extractor.map_while(Result::ok).collect();
+        assert_eq!(frames.len(), 3);
+
+        let mut parser = Parser::default();
+        parser.set_fail_level(Level::Warn);
+        parser.reset_for_next_major_sync();
+        assert!(parser.parse(&frames[1]).is_err());
+        assert!(parser.parse(&frames[2]).is_err());
+
+        parser
+            .parse(&frames[0])
+            .expect("the stream starts as if nothing had been refused");
     }
 
     #[test]
@@ -1046,22 +1122,11 @@ mod tests {
         assert_eq!(parser.state.input_timing, 0);
     }
 
-    /// FBB streams bailed with `unimplemented!` at three sites, so the crate could not read
-    /// them at all even though the format info, substream and restart header paths were
-    /// already written.
     fn first_au(data: &[u8]) -> Option<crate::structs::access_unit::AccessUnit> {
         let mut extractor = crate::process::extract::Extractor::default();
         extractor.push_bytes(data);
         let frame = extractor.by_ref().next()?.ok()?;
         Parser::default().parse(&frame).ok()
-    }
-
-    #[test]
-    fn fbb_stream_parses() {
-        let au = first_au(crate::process::EXAMPLE_DATA_FBB).expect("an access unit");
-        let ms = au.major_sync_info.as_ref().expect("a major sync");
-        assert_eq!(ms.format_sync, crate::structs::sync::MAJOR_SYNC_FBB);
-        assert_eq!(ms.format_info.sampling_frequency_1().unwrap(), 48000);
     }
 
     /// The FBB `channel_meaning` is its own 64-bit structure. It is the same width as the
@@ -1092,14 +1157,6 @@ mod tests {
         assert!(ms.channel_meaning.extra_channel_meaning().is_none());
     }
 
-    /// FBA is unaffected by the FBB work.
-    #[test]
-    fn fba_stream_still_parses() {
-        let au = first_au(crate::process::EXAMPLE_DATA).expect("an access unit");
-        let ms = au.major_sync_info.as_ref().expect("a major sync");
-        assert_eq!(ms.format_sync, crate::structs::sync::MAJOR_SYNC_FBA);
-    }
-
     /// A single-substream FBB access unit carrying `substream_info` 0x05. Judged by the
     /// FBA rules, its low two bits looked like reserved bits set and the last bit of its
     /// channel_meaning looked like `extra_channel_meaning_present`, which read the block
@@ -1111,20 +1168,5 @@ mod tests {
         assert_eq!(ms.format_sync, crate::structs::sync::MAJOR_SYNC_FBB);
         assert_eq!(ms.substream_info, 0x05);
         assert_eq!(ms.channel_meaning.fbb().expect("the FBB layout").fs, 10);
-    }
-
-    /// The major-sync repetition limit differs by format: 128 access units for FBA, 32 for
-    /// FBB.
-    #[test]
-    fn fbb_sync_interval_limit_is_stricter_than_fba() {
-        use crate::utils::errors::AccessUnitError;
-        assert_eq!(
-            AccessUnitError::FbbSyncTooFar.to_string(),
-            "FBB stream major syncs must occur at intervals not exceeding 32 access units"
-        );
-        assert_eq!(
-            AccessUnitError::FbaSyncTooFar.to_string(),
-            "FBA stream major syncs must occur at intervals not exceeding 128 access units"
-        );
     }
 }

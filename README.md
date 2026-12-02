@@ -73,7 +73,7 @@ tests at directories of `.ec3` and `.dts` streams of your own.
 ## Licence
 
 LGPL-3.0-or-later (`LICENSE`: the LGPL-3.0 text and the GPL-3.0 text it builds on). The
-vendored crates keep their own licences (dca LGPL-2.1-or-later, truehd and auro
+vendored crates keep their own licences (dca LGPL-2.1-or-later, truehd, oamd and auro
 Apache-2.0, auro's layout tables MIT), and FFmpeg's decoder inside the shared library is
 LGPL-2.1-or-later; `NOTICE` lists who wrote what. The Apache-2.0 parts are why the whole
 is distributed under version 3 of the LGPL.

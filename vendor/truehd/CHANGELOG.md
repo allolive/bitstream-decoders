@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
+### Added
+- `process::describe::StreamDescription` says what a stream is without decoding it: the format and, for each presentation, its channels, layout, levels and type, as typed values. It is built from an access unit that carries a major sync, or by `from_bytes` from the first bytes of a stream
+- `ChannelLabel::as_str` gives the name of a label
+- A check that is logged carries its rule id in the record, as the key `code`. The `log` dependency takes its `kv` feature for that, which adds no crate
+- `ExtraChannelMeaning::carries_objects` and `bed_assignment` read what the major sync declares of the 16-channel presentation: whether it carries dynamic objects, and its bed as object audio metadata names it
+- `ChannelGroup::from_multichannel_modifier` reads the 6ch and 8ch decoder channel modifiers, where 3 is reserved and not mono as in the 2ch field. `from_modifier` remains the reader for the 2ch field
+- `AccessUnit::has_invalid_branch` and `DecoderState::has_invalid_branch` mark the access unit where the stream restarts: at a branch the buffer-model conditions reject (#37), or where `substream_info` changes
+- `PresentationMap::top_substream` and `presentation_topped_by` relate a presentation to the substream it ends at
+- `ParserState::restart_stream_clock`, the part of `restart_stream_for_branch` that does not wait for a restart header
+- Error variants `DecodeError::UnreadableObjectAudioMetadata`, `ExtraDataError::EvoFrameOverrun`, `ExtractError::InvalidAccessUnitLength`, `ExtractError::InvalidSubstreamCount`, `SyncError::InvalidSubstreamCount`, `RestartHeaderError::ChannelRangeReversed` and `RestartHeaderError::MatrixChannelsLeaveNoNoise`. The error enums are not `non_exhaustive`, so a match over one of them needs the new arms
+- `process::stream::StreamDecoder` takes a stream in fragments of any size and returns each decoded access unit with its PCM, object audio metadata and sample position per presentation. A change of layout or sample rate starts a new epoch, and an error is final until `reset` (#40, by @P0SlX)
+
+### Changed
+- **BREAKING**: `Block::bypassed_lsb`, `Block::block_data` and `DecodedAccessUnit::pcm_data` are `Vec<[i32; 16]>` with one row per sample instead of 160-row arrays. Indexing by sample and channel works as before; code that names the array type or reads rows past the block or access unit has to change. Decoding an Atmos stream takes about 20% less time, most of it formerly spent copying unused rows (#42, by @superuser404notfound)
+- `Crc8::update` advances eight bytes per step instead of one, with the same result. The substream check runs over every byte of the stream, and decoding takes 1 to 5% less time (#44, by @harletty)
+- **BREAKING**: `DecoderState::has_duplicate_sample`, `DecoderSubstreamState::lossless_check_i32` and `lossless_check_i32_prev_au` are removed with the sample comparison they served
+- **BREAKING**: `structs::oamd` re-exports the [`oamd`](https://crates.io/crates/oamd) crate, which now owns these structures. Every type and function keeps the path it had, but `TEST_DATA` is `EXAMPLE_DATA` there and the other test payloads are no longer public
+- Updated the `oamd` floor to 0.1.3. It rejects malformed metadata it used to panic on or misread, and corrects the depth factor of a screen-anchored object, the gain of an object coded to repeat the previous object's, and the reserved divergence mode 3
+
+### Fixed
+
+#### Presentations
+- With `substream_info` 0x24 or 0x34, and 0xA4 or 0xB4 with objects, the eight-channel presentation ends at substream 1 while the six-channel one is a copy of the two-channel one. The decoder built it from the six-channel presentation's substreams and labels, and took the two-channel presentation for the highest. `presentation_type_by_index` now reports that presentation as its own, and `CopyOf` names the presentation copied
+- The decoder left out a presentation that sits above the one a higher requested presentation copies. With `substream_info` 0x18, where presentation 2 is a copy of presentation 0, asking for presentations 1 and 2 returned presentation 1 as silence
+- `PresentationMap::with_substream_info` ignores `extended_substream_info` where `substream_info` declares no 16-channel presentation. A stream setting those undefined bits used to be decoded from substreams it does not have
+- `DecodedAccessUnit::channel_labels` is read at every major sync. It kept the labels of the first one when a later major sync changed the channel assignment without changing `substream_info`
+
+#### Stream changes and timing
+- The decoder starts over when `substream_info` or `extended_substream_info` changes with the substream count unchanged. It used to decode the new stream's presentations from the old layout's substreams. `DecodedAccessUnit::substream_info_changed` is also set where the substream count changes, which it used to miss
+- The parser restarts its timing and FIFO model when `substream_info` or `extended_substream_info` changes, as it does at a branch the buffer-model conditions reject. It used to time the new stream on the old clock and report `FifoError::Underrun` on every later access unit
+- The parser reads the access unit where the substream count changes with the count its major sync declares. It used the old count, so the substream directory failed the parity check and the new stream was only read from its next major sync
+- The extractor locks on to the major sync where a stream's substream count changes, as where a disc turns from 5.1 to Atmos. It took the change for corruption, and up to 128 access units of the new stream were lost
+- `DecodedAccessUnit::is_duplicate` is set for an access unit whose restart header opens it at the output time of the one before it, as the first one after a seamless branch can be. It also required the two to decode to the same samples, which separate encodes of that time seldom do on an Atmos stream, so that time was returned twice (found by @harletty)
+- A seamless branch that follows a stream restart took its output timing deviation from the first access unit of the input, so every later major sync read as another branch. The deviation is now taken from the timing history, which begins where the stream does
+- A fixed-rate stream reported `AccessUnitError::FixedRateMismatch` on every access unit after a stream restart: the bytes were counted from the start of the input and the time from the restart. Both are now counted from the restart
+- The first restart header after a branch the buffer-model conditions reject could fail with `RestartHeaderError::LosslessCheckMismatch` although nothing was decoded wrong, since its check covers samples from before the splice. That access unit is now excused, as past an accepted branch (#37, fixed by @sven-pke)
+
+#### Decoding
+- An object audio metadata payload that cannot be read no longer fails the access unit. It is skipped with a warning, unless the fail level makes it an error, and the payloads are not read at all when the object presentation is not decoded
+- A terminator in an access unit that also carries a restart header lost its `zero_samples`, so `DecodedAccessUnit::sample_length` reported the whole access unit. This is the case of a stream ending on a major sync
+- The two noise channels of a 0x31EA substream were scaled by `dither_shift` in eight bits, so the noise wrapped for a shift of 1 to 7, and a shift of 8 or more panicked with overflow checks on
+
+#### Damaged and malformed streams
+- Headers declaring more than the format has room for made the parser or decoder index past fixed-size state and panic. A major sync with 0 or more than 4 substreams, a restart header whose `min_chan` exceeds `max_chan + 1` or whose 0x31EA noise channels would pass the sixteenth channel, and blocks holding more samples than the access unit are now errors, and a terminator dropping more samples than the access unit holds leaves it empty (#45, reported by @Angel2mp3)
+- `Extractor` returns `ExtractError::ParityCheckFailed` for a locked access unit that fails its parity check. It was only logged, and the access units up to the next major sync went missing without an error (#45, reported by @Angel2mp3)
+- An access unit too short for its own header raises `ExtractError::InvalidAccessUnitLength` instead of waiting indefinitely for more input, and errors met while resynchronising, such as a failed major-sync CRC, are now returned instead of ending iteration. Extraction can continue at the next candidate after either (#36, fixed by @P0SlX)
+- `extra_channel_meaning` is skipped by its declared length. Without a 16-channel presentation it was left unskipped past its first word, so the major sync CRC was read from inside it and the stream was rejected
+- An Evolution frame that reads past the end of its `extra_data` raises `ExtraDataError::EvoFrameOverrun`. It used to underflow the count of padding bits: a panic with overflow checks on, and otherwise an unrelated end of input error
+- `Parser::reset_for_next_major_sync`, and so `parse_recovering` after every access unit that fails, keeps what the parser has measured over the stream: the FIFO peaks, the maximum data rate, latency and access unit size, and the byte total
+
+## [0.7.3] - 2026-11-14
+
+### Added
+- Added a `NOTICE` file with project attribution for downstream distributions.
+
+### Changed
+- Updated dependency floors (hmac 0.13 and sha2 0.11 behind `evo-protection`, log, thiserror)
+
+### Fixed
+- `SubstreamSegment::terminator` was never filled in, so `DecodedAccessUnit::sample_length` ignored the samples a stream's last access unit marks as padding and always reported the whole unit. It now ends where the stream does
+- Building or checking the crate takes well under 1 GB of memory and a few seconds again, instead of up to 17 GB and a minute. Since bitstream-io 4.10, the writer `define_huffman_tree!` generates alongside each Huffman tree doubles in size with every level of the tree, and the crate never writes those trees, so it no longer defines that writer (#47)
+- `Parser::parse` no longer reports `FifoError::Underrun` on every access unit of a stream resumed after `reset_for_next_major_sync`. `parse_recovering` was never affected
+- After a branch the buffer-model conditions reject, `hires_output_timing` could be reported malformed as `RestartHeaderError::InvalidHiresOutputTiming` or `InvalidHiresOutputTimingSequence`, because its reader was not restarted with the stream. It now is, as it already was past a branch they accept (#37, fixed by @sven-pke)
+- A skipped substream whose end pointer lies before the current read position raises `SubstreamError::SubstreamSizeUnderflow`, as the same check on a decoded substream already did, instead of panicking in debug builds and failing with an untyped error in release builds (#38, fixed by @P0SlX)
+- A timestamp read for a sync candidate that then failed its major-sync CRC was left for the next valid frame to inherit, so `info` could attribute it to the wrong access unit. It is now discarded with its candidate. Introduced in 0.7.2 (#34, fixed by @P0SlX)
+
 ## [0.7.2] - 2026-09-15
 
 ### Fixed
@@ -194,4 +262,3 @@ The panic-free parsing, recovery API, DRC state, OAMD distance and extractor buf
 - **BREAKING**: Replaced `fail_on_warning: bool` with `fail_level: log::Level` in `ParserState` and `DecoderState`
 - **BREAKING**: `ParserState::default()` now uses `log::Level::Error` instead of `fail_on_warning: false`
 - **BREAKING**: `DecoderState::default()` now uses `log::Level::Error` instead of `fail_on_warning: false`
-
