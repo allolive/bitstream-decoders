@@ -49,7 +49,9 @@
 pub mod auro;
 pub mod frame;
 pub mod names;
-pub mod spdif;
+pub mod iec61937;
+/// The DTS burst unwrapper by the name its callers use.
+pub use iec61937 as spdif;
 pub mod x;
 
 use std::collections::VecDeque;
