@@ -2,11 +2,14 @@
 //! The E-AC-3 JOC decoder on real streams: raw `.ec3` files in the directory
 //! `BD_EAC3_DIR` names (skipped when unset). Without a reference
 //! decoder the objects are checked against the core they upmix: panned back
-//! to 5.0 from their own positions they must give the front channels again,
-//! far better than with their positions shuffled.
+//! to 5.0 from their own positions they must give the front channels that
+//! carry sound again, far better than with their positions shuffled. The
+//! shuffle is a control only where it moves a sounding object: in a stream
+//! whose sounding objects all share one position it changes nothing, and the
+//! control is skipped, saying so.
 #![cfg(feature = "eac3-ffmpeg")]
 
-use bitstream_decoders::eac3::{Core, Source, ffmpeg::Ffmpeg, frame, qmf, spdif, validate::Check};
+use bitstream_decoders::eac3::{Core, Source, ffmpeg::Ffmpeg, frame, qmf, spdif, validate::{CHANNELS, Check}};
 
 fn streams() -> Vec<std::path::PathBuf> {
     let Ok(dir) = std::env::var("BD_EAC3_DIR") else { return Vec::new() };
@@ -22,6 +25,22 @@ fn program_frames(data: &[u8]) -> Vec<frame::ProgramFrame> {
     v
 }
 
+/// Below this a core channel is silent (mean square, -90 dBFS): there is
+/// nothing to downmix to. A silent channel of a coded stream sits at its
+/// coder's floor, near -120 dBFS.
+const SILENT: f64 = 1e-9;
+
+/// Whether shuffling the objects' positions by `permute` gives some object
+/// that sounds in `u` another position than its own: otherwise the shuffled
+/// downmix is the same downmix, no control.
+fn shuffle_moves_sound(u: &bitstream_decoders::eac3::Unit, permute: usize) -> bool {
+    let Some(md) = u.oamd.first() else { return false };
+    let pos = md.get_damf_pos();
+    let at = |e: usize| pos.get(e).and_then(|b| b.first()).copied();
+    let objs: Vec<usize> = (0..u.pcm.len()).filter(|&e| u.labels[e] != "LFE").collect();
+    objs.iter().enumerate().any(|(k, &e)| u.pcm[e].iter().any(|v| *v != 0.0) && at(e) != at(objs[(k + permute) % objs.len()]))
+}
+
 #[test]
 fn objects_downmix_to_the_core() {
     for path in streams() {
@@ -31,20 +50,36 @@ fn objects_downmix_to_the_core() {
         let plan = qmf::Plan::new();
         let (mut ok, mut shuffled) = (Check::new(plan.clone()), Check::new(plan));
         shuffled.permute = 1;
+        let mut moved = false;
+        let (mut energy, mut samples) = ([0f64; 5], 0usize);
         for f in program_frames(&data) {
             src.push_syncframes(&f.bytes);
             src.finish();
             let c = core.decode(&f).unwrap();
+            for (n, x) in c.channels.iter().zip(&c.pcm) {
+                if let Some(i) = CHANNELS.iter().position(|y| y == n) {
+                    energy[i] += x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                }
+            }
+            samples += c.pcm.first().map_or(0, |x| x.len());
             while let Some(u) = src.next_unit() {
                 assert!(u.objects, "{}: no objects", path.display());
+                moved |= shuffle_moves_sound(&u, shuffled.permute);
                 ok.push(&u, &c, true);
                 shuffled.push(&u, &c, true);
             }
         }
         let d = &src.decoder;
         assert_eq!((d.core_errors, d.oamd_errors, d.joc_held), (0, 0, 0), "{}", path.display());
-        for (a, b) in ok.result().iter().zip(shuffled.result()).take(3) {
-            assert!(a.snr_db > 12.0 && a.snr_db > b.snr_db + 8.0, "{}: {a:?} vs shuffled {b:?}", path.display());
+        let sounding: Vec<usize> = (0..3).filter(|&i| energy[i] / samples.max(1) as f64 > SILENT).collect();
+        assert!(!sounding.is_empty(), "{}: no front channel carries sound", path.display());
+        let (a, b) = (ok.result(), shuffled.result());
+        if !moved {
+            eprintln!("{}: every sounding object shares its position with the one the shuffle gives it, no control", path.display());
+        }
+        for i in sounding {
+            assert!(a[i].snr_db > 12.0, "{}: {:?}", path.display(), a[i]);
+            assert!(!moved || a[i].snr_db > b[i].snr_db + 8.0, "{}: {:?} vs shuffled {:?}", path.display(), a[i], b[i]);
         }
     }
 }
@@ -87,4 +122,27 @@ fn spdif_bursts(payloads: &[Vec<u8>], period: usize) -> Vec<u8> {
         words.extend(w);
     }
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// The control's gate: a shuffle between objects at one place moves no sound,
+/// nor one that moves only silent objects; one that gives a sounding object
+/// another place does.
+#[test]
+fn the_shuffle_moves_sound_only_to_another_place() {
+    use truehd::structs::oamd::{ObjectAudioMetadataPayload, ObjectElement, ObjectInfoBlock, ObjectRenderInfo};
+    let unit = |pos3d: &[[f64; 3]], sounding: &[bool]| {
+        let block = |p: [f64; 3]| ObjectInfoBlock { object_render_info: ObjectRenderInfo { pos3d: p, ..Default::default() }, ..Default::default() };
+        let md = ObjectAudioMetadataPayload {
+            object_count: pos3d.len(),
+            object_element: Some(ObjectElement { object_data: pos3d.iter().map(|p| vec![block(*p)]).collect(), ..Default::default() }),
+            ..Default::default()
+        };
+        let pcm = sounding.iter().map(|&s| vec![if s { 0.5 } else { 0.0 }; 4]).collect();
+        bitstream_decoders::eac3::Unit { samples: 4, pcm, labels: vec!["Obj"; pos3d.len()], oamd: vec![md], objects: true, ..Default::default() }
+    };
+    let (left, right) = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    assert!(!shuffle_moves_sound(&unit(&[left, left, left], &[true, false, false]), 1));
+    assert!(!shuffle_moves_sound(&unit(&[left, left, right], &[true, false, false]), 1));
+    assert!(shuffle_moves_sound(&unit(&[left, right, left], &[true, false, false]), 1));
+    assert!(shuffle_moves_sound(&unit(&[left, left, right], &[false, true, false]), 1));
 }
