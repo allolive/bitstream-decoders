@@ -20,8 +20,8 @@ jobs:
     name: build and test (x86_64)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: FFmpeg's E-AC-3 decoder, LGPL-only
         run: |
           sudo apt-get update && sudo apt-get install -y nasm
@@ -54,8 +54,8 @@ jobs:
     name: build and test (aarch64, under qemu)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-unknown-linux-gnu
       - name: toolchain
@@ -81,7 +81,7 @@ jobs:
           so=target/aarch64-unknown-linux-gnu/release/libbitstream_decoders.so
           ! strings "$so" | grep -F "$PWD"
           mkdir -p dist && cp "$so" include/bitstream_decoders.h dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libbitstream_decoders-aarch64
           path: dist/
@@ -94,8 +94,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: libbitstream_decoders-aarch64
           path: dist
