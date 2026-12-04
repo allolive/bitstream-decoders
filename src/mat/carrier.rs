@@ -192,6 +192,35 @@ impl Unwrapper {
         self.lose();
     }
 
+    /// The carrier cut between whole bursts (a sync engine's re-land: pause bursts put in
+    /// there, or whole bursts left out), every burst before the cut pushed and its units taken.
+    /// Whether a unit was begun and not ended before it (Kodi's packer runs a frame's last
+    /// unit on into the next frame). `continues`: the next MAT frame is the one after the last
+    /// (nothing left out): the unit is kept, to be ended by it. Else that frame is another one,
+    /// whose first bytes end a unit never seen: the part held goes, nothing of it is joined to
+    /// what follows, and units are looked for again from the next major sync, not as a loss
+    /// (no `resynced`: the cut is the caller's).
+    pub fn cut(&mut self, continues: bool) -> bool {
+        let len = self.held.len();
+        let mut at = self.read;
+        while at + 2 <= len && self.held[at] == 0 && self.held[at + 1] == 0 {
+            at += 2;
+        }
+        let part = match len - at {
+            0 => false,
+            1 => self.held[at] != 0,
+            _ => {
+                let n = (be16(&self.held, at) & 0x0fff) as usize * 2;
+                n >= 4 && at + n > len
+            }
+        };
+        if part && !continues {
+            self.read = len;
+            self.seeking = true;
+        }
+        part
+    }
+
     /// The next whole unit in what was pushed, or none until more is.
     pub fn next_unit(&mut self) -> Option<Unit<'_>> {
         if self.held.len() - self.read > BODY_HOLD_MAX {

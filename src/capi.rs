@@ -1451,7 +1451,10 @@ pub unsafe extern "C" fn bd_mat_tracker_push(h: *mut BdMatTracker, p: *const u8,
 }
 
 /// 1 pause, 2 stop, 3 reset (a gap in the capture: the unwrapper reset, then the host's
-/// `restart`, then its `reset`: selection, renderer, history, resampler, metadata wait).
+/// `restart`, then its `reset`: selection, renderer, history, resampler, metadata wait);
+/// 4 and 5 a cut in the carrier between whole bursts, every burst before it pushed
+/// (`Tracker::cut`): 4 the next frame the one after the last (pause bursts put in), 5 frames
+/// left out. For 4 and 5: 1 when a unit was begun before the cut and not ended, else 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bd_mat_tracker_event(h: *mut BdMatTracker, what: u32) -> i32 {
     let Some(h) = (unsafe { h.as_mut() }) else { return BD_INVALID };
@@ -1460,6 +1463,7 @@ pub unsafe extern "C" fn bd_mat_tracker_event(h: *mut BdMatTracker, what: u32) -
             1 => h.t.pause(),
             2 => h.t.stop(),
             3 => h.t.reset(&mut CHost(&h.host)),
+            4 | 5 => return h.t.cut(what == 4) as i32,
             _ => return BD_INVALID,
         }
         BD_OK

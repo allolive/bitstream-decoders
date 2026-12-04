@@ -372,7 +372,9 @@ int32_t bd_mat_place(bd_mat_placement *h, const uint8_t *u, size_t n, uint64_t *
 bd_mat_tracker *bd_mat_tracker_open(const bd_mat_host *host);
 void bd_mat_tracker_close(bd_mat_tracker *h);
 int32_t bd_mat_tracker_push(bd_mat_tracker *h, const uint8_t *p, size_t n);
-/* 1 pause, 2 stop, 3 reset (a gap in the capture) */
+/* 1 pause, 2 stop, 3 reset (a gap in the capture); 4 and 5 a cut in the carrier between
+   whole bursts (4: the next frame follows on, 5: frames left out), returning 1 when a unit
+   begun before the cut was not ended there */
 int32_t bd_mat_tracker_event(bd_mat_tracker *h, uint32_t what);
 int32_t bd_mat_tracker_take_reference(bd_mat_tracker *h, double *place);
 int32_t bd_mat_tracker_take_first(bd_mat_tracker *h, double *place, double *offset);

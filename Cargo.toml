@@ -1,6 +1,6 @@
 [package]
 name = "bitstream-decoders"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Decoders for the bitstreams a media player passes through over IEC 61937: TrueHD (MLP) and Atmos object metadata, AC-3 and E-AC-3 with JOC objects, DTS, DTS-HD Master Audio, DTS:X and Auro-3D, into PCM, element descriptions and timing"

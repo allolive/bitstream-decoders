@@ -85,6 +85,9 @@ pub struct Tracker<P: Copy> {
     fifo_rate: u32,
     cur: (u64, usize),
     first: Option<(P, f64)>,
+    /// The carrier was cut where a unit was begun and the frame that ended it left out
+    /// (`cut`): the next unit, a major sync, comes after units skipped.
+    cut_part: bool,
 }
 
 impl<P: Copy> Default for Tracker<P> {
@@ -115,6 +118,7 @@ impl<P: Copy> Tracker<P> {
             fifo_rate: 48000,
             cur: (0, 0),
             first: None,
+            cut_part: false,
         }
     }
 
@@ -135,6 +139,22 @@ impl<P: Copy> Tracker<P> {
         self.stopped = true;
     }
 
+    /// The carrier cut between whole bursts by the player's source (a sync engine's re-land at
+    /// its mark: pause bursts put in, or whole bursts left out), every burst before it pushed.
+    /// Whether a unit was begun before the cut and not ended (`Unwrapper::cut`). `continues`:
+    /// nothing was left out, the next frame ends that unit (the player may decode it and not
+    /// play it: its sound is before the cut). Else the part goes, units are looked for again
+    /// from the next major sync, and before that one the player is told, in order: silence of
+    /// the units whose places were skipped (that unit's and the others' up to the major sync:
+    /// their time is the stream's), then `restart`. The units the cut left out are no loss:
+    /// their input timing tells them, as any removal (`cut_only` is the player's at a unit not
+    /// a major sync; at a major sync a branch, no silence).
+    pub fn cut(&mut self, continues: bool) -> bool {
+        let part = self.unwrap.cut(continues);
+        self.cut_part = part && !continues;
+        part
+    }
+
     /// A gap in the capture. In order: the unwrapper reset, the decoder restarted
     /// (`Host::restart`), the presentation looked for again, the renderer reset and the
     /// presentation history cleared (`Host::reset`, which goes on with the resampler reset and
@@ -152,6 +172,7 @@ impl<P: Copy> Tracker<P> {
         self.reference_pending = true;
         self.stretched = 0.0;
         self.removed = 0.0;
+        self.cut_part = false;
     }
 
     /// The place the timeline was last referenced at, taken.
@@ -207,6 +228,16 @@ impl<P: Copy> Tracker<P> {
     }
 
     fn step<H: Host<Place = P>>(&mut self, u: &[u8], a: u64, rs: bool, host: &mut H) {
+        if std::mem::take(&mut self.cut_part) {
+            // the places skipped up to this major sync: their units' time, silent
+            if let Some(al) = self.a_last {
+                let skipped = (a.saturating_sub(al) as f64 / SLOT_BODY - 1.0).round();
+                if skipped >= 1.0 {
+                    host.silence(skipped as u64);
+                }
+            }
+            host.restart();
+        }
         let ot = output_timing(u);
         let stop_seen = rs && self.stopped;
         if rs {
@@ -395,6 +426,8 @@ mod tests {
         place: u64,
         /// Decodes that produce nothing (each ends in `silence(1)`), from the start.
         empty: usize,
+        /// Every unit given to decode.
+        units: Vec<Vec<u8>>,
     }
 
     impl Host for Rec {
@@ -426,6 +459,7 @@ mod tests {
         }
         fn decode(&mut self, unit: &[u8], offset: f64, first: &mut Option<(u64, f64)>) {
             self.calls.push(Call::Decode(unit.len(), offset));
+            self.units.push(unit.to_vec());
             if self.empty > 0 {
                 self.empty -= 1;
                 self.silence(1);
@@ -764,5 +798,85 @@ mod tests {
         push(&mut t, &testing::wrap(&frames), &mut h);
         assert!(h.silences().iter().any(|&k| k > 1), "the dropped frame's silence");
         assert!(t.take_first().is_none());
+    }
+
+    /// Every unit begun all but 60 bytes of a slot late: each frame's last one runs on into
+    /// the next frame (Kodi's packer writes what does not fit there into the next).
+    fn straddled(n: usize) -> Vec<u64> {
+        (0..n).map(|k| 2 * (((k + 1) as f64 * SLOT_BODY - 60.0) / 2.0).round() as u64).collect()
+    }
+
+    /// The carrier cut after frame `c` (every burst before it pushed, `cut` told), the next
+    /// frame the one after it: the unit begun in frame `c - 1` is held and ended by frame `c`
+    /// after the pause bursts; every unit decoded, nothing silent, nothing lost or removed.
+    #[test]
+    fn a_cut_with_the_next_frame_after_it_keeps_the_unit_it_ends() {
+        let u = stream("fba_176k.mlp", 3);
+        let pos = straddled(u.len());
+        let frames = testing::frames(&u, &pos, true);
+        for c in [3, 5, 6] {
+            let mut t = Tracker::new();
+            let mut h = Rec::default();
+            push(&mut t, &testing::wrap(&frames[..c]), &mut h);
+            let begun = (0..u.len()).find(|&k| pos[k] as usize + u[k].len() > c * BODY).unwrap();
+            assert!((pos[begun] as usize) < c * BODY, "frame {c}: a unit runs on into it");
+            assert!(t.cut(true), "frame {c}: the unit begun before the cut held");
+            for _ in 0..4 {
+                t.push(&testing::pause_period(), &mut h);
+            }
+            push(&mut t, &testing::wrap(&frames[c..]), &mut h);
+            assert_eq!(h.decodes(), u.len(), "frame {c}");
+            assert!(h.silences().is_empty(), "frame {c}: {:?}", h.silences());
+            assert_eq!(h.count(&Call::CutOnly), 0, "frame {c}");
+            assert_eq!(t.counts().losses, 0);
+        }
+    }
+
+    /// The carrier cut after frame `c`, frames `c..c + d` left out: the part of the unit begun
+    /// in frame `c - 1` goes (before, the unwrapper joined it to frame `c + d`'s bytes: a unit
+    /// of garbage, failed, one unit's silence too many: what followed a unit late). Every unit
+    /// begun in a frame seen is either decoded or silent, in order, the silence told before the
+    /// major sync the decoding starts again at; those begun in the frames left out are removed
+    /// (no time); nothing decoded that is not a unit; no loss counted.
+    #[test]
+    fn a_cut_with_frames_left_out_lets_the_unit_it_split_go() {
+        // (a major sync every 64 units: one after each cut's frames left out)
+        let u = stream("fba_176k.mlp", 5);
+        let pos = straddled(u.len());
+        let frames = testing::frames(&u, &pos, true);
+        for (c, d) in [(3, 2), (5, 1), (6, 3)] {
+            let mut t = Tracker::new();
+            let mut h = Rec::default();
+            push(&mut t, &testing::wrap(&frames[..c]), &mut h);
+            assert!(t.cut(false), "frame {c}");
+            push(&mut t, &testing::wrap(&frames[c + d..]), &mut h);
+            let (lo, hi) = ((c * BODY) as u64, ((c + d) * BODY) as u64);
+            let removed = pos.iter().filter(|&&p| p >= lo && p < hi).count();
+            let silent: u64 = h.silences().iter().sum();
+            assert_eq!(silent as usize + h.decodes(), u.len() - removed, "({c}, {d}): {:?}", h.silences());
+            assert!(h.units.iter().all(|x| u.contains(x)), "({c}, {d}): a unit of garbage decoded");
+            // the silence, then the decoding started again, then the major sync decoded
+            let at = h.calls.iter().position(|x| matches!(x, Call::Silence(_))).expect("silence");
+            assert_eq!(h.calls[at + 1], Call::Restart, "({c}, {d}): {:?}", &h.calls[at..at + 3]);
+            assert_eq!(t.counts().losses, 0);
+        }
+    }
+
+    /// The same without the cut told: what the unwrapper held was joined to the next frame
+    /// kept (the case the cut is for): a unit of garbage given to decode.
+    #[test]
+    fn without_the_cut_told_a_split_unit_is_read_on_into_the_next_frame_kept() {
+        let u = stream("fba_176k.mlp", 5);
+        let pos = straddled(u.len());
+        let frames = testing::frames(&u, &pos, true);
+        let (c, d) = (3, 2);
+        let mut t = Tracker::new();
+        let mut h = Rec::default();
+        push(&mut t, &testing::wrap(&frames[..c]), &mut h);
+        push(&mut t, &testing::wrap(&frames[c + d..]), &mut h);
+        let (lo, hi) = ((c * BODY) as u64, ((c + d) * BODY) as u64);
+        let removed = pos.iter().filter(|&&p| p >= lo && p < hi).count();
+        let _ = removed;
+        assert!(h.units.iter().any(|x| !u.contains(x)), "a unit of garbage decoded");
     }
 }
