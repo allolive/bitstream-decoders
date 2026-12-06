@@ -587,14 +587,23 @@ fn unwrapping_the_input_timing_does_not_grow_with_the_stream() {
     let _ = parser.parse(&frame);
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_millis(50), "{took:?}");
-    // and it is the step-by-step unwrap's value
+    // and it is the step-by-step unwrap's value, the deviation taken off first
     for prev in [0usize, 5, 0xFFFF, 0x10000, 0x1_2345, 0x7_FFFF] {
         for timing in [0usize, 4, 0x2345, 0xFFFF] {
-            let mut stepped = timing;
-            while prev > stepped {
-                stepped += 0x10000;
+            for deviation in [0usize, 3, 0x8000] {
+                let mut stepped = (timing as u16).wrapping_sub(deviation as u16) as usize;
+                while prev > stepped {
+                    stepped += 0x10000;
+                }
+                let mut state = parse::ParserState {
+                    input_timing: timing,
+                    output_timing_deviation: deviation,
+                    prev_unwrapped_input_timing: prev,
+                    ..Default::default()
+                };
+                state.unwrap_input_timing();
+                assert_eq!(state.unwrapped_input_timing, stepped, "{prev:#x} {timing:#x} {deviation:#x}");
             }
-            assert_eq!(crate::utils::timing::unwrap_after(prev, timing), stepped, "{prev:#x} {timing:#x}");
         }
     }
 }

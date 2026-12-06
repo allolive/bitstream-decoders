@@ -285,14 +285,7 @@ impl RestartHeader {
                         // The arrival was unwrapped before the branch was judged, so a
                         // restarted input clock reads a wrap late. Re-run it now the
                         // deviation aligns the two clocks.
-                        let arrival = crate::utils::timing::unwrap_after(
-                            state.prev_unwrapped_input_timing,
-                            (state.input_timing as u16)
-                                .wrapping_sub(state.output_timing_deviation as u16)
-                                as usize,
-                        );
-
-                        state.unwrapped_input_timing = arrival;
+                        state.unwrap_input_timing();
 
                         info!(
                             "AU {}: Valid seamless branch. Latency {} -> {}",

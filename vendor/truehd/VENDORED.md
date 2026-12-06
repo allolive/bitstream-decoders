@@ -1,14 +1,14 @@
 # truehd, vendored
 
-Source: the `truehd` crate, version 0.8.0, as published on crates.io
-(https://crates.io/crates/truehd/0.8.0; upstream
+Source: the `truehd` crate, version 0.8.1, as published on crates.io
+(https://crates.io/crates/truehd/0.8.1; upstream
 https://github.com/truehdd/truehdd, directory `truehd/`, commit
-da786704b0fe192e92439eb5a2a43956f99bfa65 as `.cargo_vcs_info.json` records).
+4b995757d4e6dc00cfefd3cc0e8e7e9eb7e19d9d as `.cargo_vcs_info.json` records).
 Licence: Apache-2.0 (see LICENSE and NOTICE).
 
 This is a working copy of ours, built in place of the crates.io package
 through `[patch.crates-io]` in the root `Cargo.toml`. Every file not listed
-below is the published 0.8.0 file, unchanged.
+below is the published 0.8.1 file, unchanged.
 
 Since 0.8.0 the object audio metadata parser is a crate of its own, `oamd`,
 which `src/structs/oamd.rs` re-exports. It is vendored next to this one, in
@@ -17,7 +17,7 @@ which `src/structs/oamd.rs` re-exports. It is vendored next to this one, in
 ## Changes from upstream
 
 Modified 2026-10 to 2026-12 by the bitstream-decoders contributors, first
-against truehd 0.7.2 and carried onto 0.8.0. Each changed source file says so
+against truehd 0.7.2 and carried onto 0.8.0 and 0.8.1. Each changed source file says so
 in a comment at its top.
 
 - `src/process/decode.rs`: `Decoder::decode_presentations_into` decodes into
@@ -39,10 +39,9 @@ in a comment at its top.
   (`clear_branches`); checks below the fail level and extra-data parity
   failures counted.
 - `src/process/mod.rs`: tests of the counts, of decoding into kept results
-  and of the timing unwrap.
-- `src/structs/access_unit.rs`, `src/structs/restart_header.rs`,
-  `src/utils/timing.rs`: input timing unwrapped in one step, not one per
-  16-bit wrap; a lossless-check mismatch counted.
+  and of the timing unwrap (its cost, and upstream's one-step unwrap against
+  the step-per-wrap loop it replaced).
+- `src/structs/restart_header.rs`: a lossless-check mismatch counted.
 - `src/structs/block.rs`: a block's rows taken from the parser's spare rows.
 - `src/structs/substream.rs`: a segment's block list taken from the parser's
   spare lists.
@@ -93,14 +92,24 @@ Ours against 0.7.2, which 0.8.0 (or 0.7.3) covers in its own way:
   Huffman trees without their writer (0.7.3, #47);
 - the object metadata fixes now in `oamd` (see vendor/oamd/VENDORED.md).
 
+### Changes upstream now makes, dropped at 0.8.1
+
+- the input timing unwrapped in one step, not one per 16-bit wrap (ours in
+  `src/structs/access_unit.rs`, `src/structs/restart_header.rs` and
+  `src/utils/timing.rs`, `unwrap_after`): 0.8.1 does it in
+  `ParserState::unwrap_input_timing`, upstream 69b734c, which gives the same
+  value (the first tick at or after the previous arrival that agrees with the
+  16-bit one); the test in `src/process/mod.rs` checks it against the
+  step-per-wrap loop.
+
 ## Taking a later upstream version
 
-With `O` the unpacked 0.8.0 crate and `N` the unpacked new one (for example
+With `O` the unpacked 0.8.1 crate and `N` the unpacked new one (for example
 `curl -L https://crates.io/api/v1/crates/truehd/<version>/download | tar xz`):
 
 - a file not in the list above: copy it from `N`;
 - a file in the list: `git merge-file vendor/truehd/<file> $O/<file> $N/<file>`,
-  a three-way merge of our copy, the 0.8.0 file and the new one; conflict
+  a three-way merge of our copy, the 0.8.1 file and the new one; conflict
   markers show where upstream touched what we changed.
 
 A clean merge can still keep a check twice when upstream added its own

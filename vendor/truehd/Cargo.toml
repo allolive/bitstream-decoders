@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "truehd"
-version = "0.8.0"
+version = "0.8.1"
 authors = ["Rainbaby"]
 build = false
 exclude = [

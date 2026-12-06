@@ -1,5 +1,3 @@
-// Modified 2026-10 by the bitstream-decoders contributors: see VENDORED.md.
-
 use anyhow::{Result, anyhow, bail};
 use log::Level::{Error, Warn};
 use log::trace;
@@ -105,23 +103,15 @@ impl AccessUnit {
             state.first_total_access_unit_length = state.total_access_unit_length;
         }
 
-        {
-            let unwrapped_input_timing = crate::utils::timing::unwrap_after(
-                state.prev_unwrapped_input_timing,
-                au.input_timing
-                    .wrapping_sub(state.output_timing_deviation as u16) as usize,
-            );
+        state.unwrap_input_timing();
 
-            trace!(
-                "AU {}: unwrapped_input_timing = {}",
-                state.au_counter, unwrapped_input_timing
-            );
+        trace!(
+            "AU {}: unwrapped_input_timing = {}",
+            state.au_counter, state.unwrapped_input_timing
+        );
 
-            state.unwrapped_input_timing = unwrapped_input_timing;
-
-            if !state.has_parsed_au {
-                state.first_unwrapped_input_timing = state.unwrapped_input_timing;
-            }
+        if !state.has_parsed_au {
+            state.first_unwrapped_input_timing = state.unwrapped_input_timing;
         }
 
         let mut parity = reader.parity_check_nibble_for_last_n_bits(32)?;

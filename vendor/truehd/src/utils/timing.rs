@@ -1,5 +1,3 @@
-// Modified 2026-10 by the bitstream-decoders contributors: see VENDORED.md.
-
 //! High-resolution output timing.
 //!
 //! `output_timing` is 16 bits and wraps; this field carries the high half, one bit per
@@ -266,16 +264,5 @@ mod tests {
             }),
             "the caller is handed the sequence error to report"
         );
-    }
-}
-
-/// The first value at or after `prev` whose low 16 bits are `timing`'s: a
-/// 16-bit timing unwrapped after the last one, in one step.
-pub fn unwrap_after(prev: usize, timing: usize) -> usize {
-    let timing = timing & 0xFFFF;
-    if prev <= timing {
-        timing
-    } else {
-        timing + (prev - timing).div_ceil(0x10000) * 0x10000
     }
 }
