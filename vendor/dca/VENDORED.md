@@ -1,7 +1,7 @@
 # dca, vendored
 
 Source: https://github.com/harletty/harletty-bridge, directory `dca/`
-Baseline: commit f3972a7cd19fbfc7ed615a27a9f64ff94e6fffbd (2026-11-30, main),
+Baseline: commit c54cbd769972785d2112e8473769e4cfb19fe18f (2026-12-15, main),
 crate version 0.9.0 (no release since); first taken at 69a31ac010 (2026-11-13)
 Licence: LGPL-2.1-or-later (see LICENSE and NOTICE; most of it is a Rust
 translation of FFmpeg's DCA decoder, from libavcodec of FFmpeg 8.0, as NOTICE
@@ -83,7 +83,7 @@ Added:
 
 ## Upstream changes taken
 
-From 69a31ac to f3972a7, upstream changed `dca/` in four commits (#177),
+From 69a31ac to c54cbd7, upstream changed `dca/` in four commits (#177),
 all taken:
 
 - 559ada4 "dca: decode the XCH rear centre as the lossless residual base"
@@ -112,7 +112,7 @@ With `M` the mirror and `P` a scratch patch file:
 
     git -C $M remote update
     git fetch $M <new commit>    # the baseline's and the new blobs, local objects only
-    git -C $M diff f3972a7 <new commit> --relative=dca \
+    git -C $M diff c54cbd7 <new commit> --relative=dca \
         -- dca ':!dca/examples' ':!dca/fuzz' > $P
     git apply --3way --directory=vendor/dca $P
 
@@ -121,5 +121,5 @@ repository. Conflict markers show where upstream touched a file of the list
 above; resolve them, commit, move the baseline named above to the new commit,
 and update the list.
 
-Upstream fixes the baseline lacks, taken from its history after f3972a7, are
+Upstream fixes the baseline lacks, taken from its history after c54cbd7, are
 worth checking at each update.
