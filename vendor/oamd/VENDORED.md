@@ -27,7 +27,10 @@ changes to truehd 0.7.2's `src/structs/oamd.rs` (see vendor/truehd/VENDORED.md).
   - an extended object element that comes before the object element is read
     after it (it describes that element's objects and blocks), bounded by its
     own size;
-  - tests of the three.
+  - `ObjectBasicInfo::read` maps `obj_basic_info_bits` bit 1 (`& 2`) to
+    `object_gain` and bit 0 (`& 1`) to `object_priority` (ETSI TS 103 420
+    clause 5.5.4.5);
+  - tests of the four.
 
 Added: `VENDORED.md`, this file.
 

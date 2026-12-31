@@ -467,6 +467,16 @@ pub unsafe extern "C" fn bd_eac3_counts(h: *const BdEac3, out: *mut BdEac3Counts
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_eac3_drc_db(h: *const BdEac3, mode: u8) -> f32 {
+    let Some(h) = (unsafe { h.as_ref() }) else { return 0.0 };
+    guard(0.0, || {
+        each_eac3!(&h.src, s => {
+            s.decoder.drc_db(mode)
+        })
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // DTS
 
@@ -933,6 +943,13 @@ pub unsafe extern "C" fn bd_thd_counts(h: *const BdThd, oamd_errors: *mut u64, s
         }
     }
     BD_OK
+}
+
+/// Latest TrueHD bitstream DRC gain in dB (`mode`: `0` = off, `1` = line, `2` = RF/heavy).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bd_thd_drc_db(h: *const BdThd, mode: u8) -> f32 {
+    let Some(h) = (unsafe { h.as_ref() }) else { return 0.0 };
+    h.d.drc_db(mode)
 }
 
 #[cfg(test)]

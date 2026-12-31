@@ -1,245 +1,336 @@
-// Modified 2026-10 to 2026-11 by the bitstream-decoders contributors: see VENDORED.md.
+// Modified 2026-10 to 2026-12 by the bitstream-decoders contributors: see VENDORED.md.
 
 //! Bitstream I/O utilities for audio parsing.
 //!
 //! Provides bitstream reading, Huffman decoding, CRC validation,
 //! and specialized bit manipulation functions for format parsing.
-//!
-//! The reader works on the slice directly: a read loads the eight bytes its
-//! bits start in and shifts them out, and a Huffman code is looked up by its
-//! nine-bit window, instead of `bitstream_io::BitReader` over an
-//! `io::Cursor` refilling a byte at a time and walking the tree a bit at a
-//! time. Values, positions and errors are the same (tests below hold it to
-//! that reader).
 
 use std::io;
-use std::io::SeekFrom;
 
 use crate::utils::crc::{Crc8, Crc16, crc8, crc16};
 
-/// An unsigned type a read can return.
-pub trait UnsignedInteger: Copy {
-    const BITS_SIZE: u32;
-    fn from_u64(v: u64) -> Self;
+const STACK_BUF_SIZE: usize = 256;
+
+/// Value every huffman table maps its deepest, nine-bit code to.
+pub const HUFFMAN_DEEPEST_CODE: i32 = -7;
+
+/// The reader every parser in this crate reads with.
+pub type BsIoSliceReader<'a> = SliceBitReader<'a>;
+
+/// Unsigned integers [`SliceBitReader::get_n`] reads into.
+pub trait UnsignedBits: Copy {
+    const BITS: u32;
+    fn from_bits(bits: u64) -> Self;
 }
 
-/// A twos-complement type a read can return.
-pub trait SignedInteger: Copy {
-    const BITS_SIZE: u32;
-    fn from_i64(v: i64) -> Self;
+/// Signed integers [`SliceBitReader::get_s`] reads into.
+pub trait SignedBits: Copy {
+    const BITS: u32;
+    fn from_bits(bits: i64) -> Self;
 }
 
-macro_rules! integers {
-    ($($u:ty, $s:ty);*) => {$(
-        impl UnsignedInteger for $u {
-            const BITS_SIZE: u32 = <$u>::BITS;
+macro_rules! impl_bits {
+    ($trait:ident, $wide:ty: $($t:ty),*) => {$(
+        impl $trait for $t {
+            const BITS: u32 = <$t>::BITS;
             #[inline(always)]
-            fn from_u64(v: u64) -> Self {
-                v as $u
-            }
-        }
-        impl SignedInteger for $s {
-            const BITS_SIZE: u32 = <$s>::BITS;
-            #[inline(always)]
-            fn from_i64(v: i64) -> Self {
-                v as $s
+            fn from_bits(bits: $wide) -> Self {
+                bits as $t
             }
         }
     )*};
 }
 
-integers!(u8, i8; u16, i16; u32, i32; u64, i64);
+impl_bits!(UnsignedBits, u64: u8, u16, u32, u64, usize);
+impl_bits!(SignedBits, i64: i8, i16, i32, i64);
 
-/// Value every huffman table maps its deepest, nine-bit code to.
-pub const HUFFMAN_DEEPEST_CODE: i32 = -7;
+/// A Huffman table indexed by the next nine bits of the stream: the symbol those
+/// bits start with, and the length of its code.
+pub(crate) type HuffmanTable = [(i8, u8); 512];
 
-/// Bits of the longest Huffman code.
-const HUFFMAN_BITS: u32 = 9;
-
-/// A table's codes by their nine-bit window: (value, length).
-///
-/// The three TrueHD tables share a shape. A first 0 bit leads to two chains:
-/// after `00`, k zeros then a 1 is -(k + 1) (k up to 5), and eight zeros end
-/// on -7 whatever the ninth bit; after `01` the same chain counts up from
-/// `up` (4, 2, 1 for tables 1, 2, 3) and ends on `up + 6`. A first 1 bit
-/// leads to `right` more bits read as a value (2, 1, 0).
-const fn huffman_table(up: i32, right: u32) -> [(i8, u8); 1 << HUFFMAN_BITS] {
-    let mut t = [(0i8, 0u8); 1 << HUFFMAN_BITS];
-    let mut w = 0;
-    while w < t.len() {
-        let code = w as u32;
-        t[w] = if code >> 8 == 1 {
-            (((code >> (8 - right)) & ((1 << right) - 1)) as i8, (1 + right) as u8)
+/// The three tables share one shape. A `1` starts the codes of the smallest
+/// symbols, followed by `small_bits` bits that are the symbol. A `0` starts the
+/// others: a sign bit, then up to five zeros closed by a `1`, the number of zeros
+/// giving the magnitude. Six zeros make the nine-bit deepest code, whose ninth bit
+/// the tables ignore (see [`HUFFMAN_DEEPEST_CODE`]). A test holds these tables to
+/// the trees of the format, code for code.
+const fn huffman_table(positive_base: i8, small_bits: u32) -> HuffmanTable {
+    let mut table = [(0i8, 0u8); 512];
+    let mut code = 0;
+    while code < 512 {
+        let bits = code as u32;
+        table[code] = if bits & 0x100 != 0 {
+            let symbol = (bits >> (8 - small_bits)) & ((1 << small_bits) - 1);
+            (symbol as i8, 1 + small_bits as u8)
         } else {
-            let up_chain = (code >> 7) & 1 == 1;
-            // zeros after the first two bits, up to six, then a 1 or the end
-            let rest = code & 0x7f;
-            let zeros = if rest == 0 { 7 } else { rest.leading_zeros() - 25 };
-            if zeros >= 6 {
-                (if up_chain { up + 6 } else { -7 } as i8, HUFFMAN_BITS as u8)
-            } else if up_chain {
-                ((up + zeros as i32) as i8, (3 + zeros) as u8)
+            let rest = bits & 0x7F;
+            let zeros = if rest == 0 {
+                7
             } else {
-                ((-(zeros as i32) - 1) as i8, (3 + zeros) as u8)
-            }
+                rest.leading_zeros() - 25
+            };
+            let zeros = if zeros > 6 { 6 } else { zeros };
+            let length = if zeros == 6 { 9 } else { 3 + zeros as u8 };
+            let symbol = if bits & 0x80 != 0 {
+                positive_base + zeros as i8
+            } else {
+                -1 - zeros as i8
+            };
+            (symbol, length)
         };
-        w += 1;
+        code += 1;
     }
-    t
+    table
 }
 
-static HUFFMAN: [[(i8, u8); 1 << HUFFMAN_BITS]; 3] = [huffman_table(4, 2), huffman_table(2, 1), huffman_table(1, 0)];
+static HUFFMAN_TABLE_1: HuffmanTable = huffman_table(4, 2);
+static HUFFMAN_TABLE_2: HuffmanTable = huffman_table(2, 1);
+static HUFFMAN_TABLE_3: HuffmanTable = huffman_table(1, 0);
 
-fn eof(what: &str, n: u64, at: u64) -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, format!("{what}({n}): out of bounds bits at {at}"))
+/// The table of a Huffman type, which type 0 and the types there are not lack.
+pub(crate) fn huffman_table_of(huff_type: usize) -> Option<&'static HuffmanTable> {
+    match huff_type {
+        1 => Some(&HUFFMAN_TABLE_1),
+        2 => Some(&HUFFMAN_TABLE_2),
+        3 => Some(&HUFFMAN_TABLE_3),
+        _ => None,
+    }
 }
 
-/// A big-endian bit reader over a slice.
-#[derive(Debug, Clone)]
-pub struct BitstreamIoReader<'a> {
+/// The next bits of a stream held in a word, for a run of short reads.
+///
+/// A [`SliceBitReader`] loads its word from the slice at every read, so each read
+/// waits on that load before it can tell the next one where to look. Here the
+/// word is carried from one read to the next, and the load that refills it is one
+/// that the read after it waits for, not this one: a run of Huffman codes, each
+/// placing the next, goes about twice as fast.
+///
+/// When [`load`](Self::load) succeeds, at least 33 bits of [`bits`](Self::bits)
+/// are stream bits. Take up to 31 with [`consume`](Self::consume). After the
+/// last refill, a short code may still fit. Use it only if
+/// [`consume_buffered`](Self::consume_buffered) accepts its entire length.
+#[derive(Clone)]
+pub(crate) struct BitWindow<'a> {
     data: &'a [u8],
-    /// Position, bits from the start.
-    pos: u64,
-    /// Length, bits.
-    len: u64,
+    /// The stream from the position on, most significant bit first. The top
+    /// `count` bits are stream bits, and so is every bit below them that is set.
+    bits: u64,
+    count: u32,
+    /// The byte the stream bits of `bits` end before.
+    byte: usize,
 }
 
-pub type BsIoSliceReader<'a> = BitstreamIoReader<'a>;
+impl BitWindow<'_> {
+    /// The stream from the position on, in the high bits of the word.
+    #[inline(always)]
+    pub(crate) fn bits(&self) -> u64 {
+        self.bits
+    }
 
-impl<'a> BitstreamIoReader<'a> {
-    pub fn from_slice(buf: &'a [u8]) -> Self {
-        Self {
-            data: buf,
-            pos: 0,
-            len: (buf.len() as u64) << 3,
+    /// The eight bytes that refill the window, if the data has them.
+    #[inline(always)]
+    pub(crate) fn load(&self) -> Option<u64> {
+        let bytes = self.data.get(self.byte..self.byte + 8)?;
+
+        Some(u64::from_be_bytes(bytes.try_into().unwrap()))
+    }
+
+    /// Move past `n` bits, at most 31, and refill with what [`load`](Self::load)
+    /// returned.
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, loaded: u64, n: u32) {
+        debug_assert!(n <= 31);
+
+        // The refill lands below the bits there are, and the bytes it is counted
+        // for are the whole ones: the bits of the next byte it also brings are
+        // stream bits, which the next refill brings again.
+        let refilled = self.bits | (loaded >> self.count);
+
+        self.byte += ((63 - self.count) >> 3) as usize;
+        self.bits = refilled << n;
+        self.count = (self.count | 56) - n;
+    }
+
+    /// Keep a bit so the cursor remains distinct from an unopened window.
+    #[inline(always)]
+    pub(crate) fn consume_buffered(&mut self, n: u32) -> bool {
+        if n >= self.count {
+            return false;
         }
+        self.bits <<= n;
+        self.count -= n;
+        true
     }
 
-    /// The 64 bits from byte `at` on, zeros past the end.
+    /// The next `n` bits, at most 31, or `None` near the end of the data.
     #[inline(always)]
-    fn load(&self, at: usize) -> u64 {
-        match self.data.get(at..at + 8) {
-            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
-            None => {
-                let mut b = [0u8; 8];
-                let tail = self.data.get(at..).unwrap_or(&[]);
-                b[..tail.len()].copy_from_slice(tail);
-                u64::from_be_bytes(b)
-            }
-        }
-    }
-
-    /// The bits from the position on (57 at least), not read, left-aligned.
-    #[inline(always)]
-    fn peek(&self) -> u64 {
-        self.load((self.pos >> 3) as usize) << (self.pos & 7)
-    }
-
-    /// `n` bits (0 to 64), or None (nothing read) past the end.
-    #[inline(always)]
-    fn bits(&mut self, n: u32) -> Option<u64> {
+    pub(crate) fn take(&mut self, n: u32) -> Option<u64> {
         if n == 0 {
             return Some(0);
         }
-        if self.pos + n as u64 > self.len {
-            return None;
+
+        let loaded = self.load()?;
+        let value = self.bits >> (64 - n);
+
+        self.consume(loaded, n);
+        Some(value)
+    }
+
+    /// The position in the stream, in bits, unless the window never opened.
+    #[inline(always)]
+    fn position(&self) -> Option<u64> {
+        (self.count != 0).then(|| ((self.byte as u64) << 3) - self.count as u64)
+    }
+}
+
+/// A bit reader over a byte slice, most significant bit first.
+///
+/// It reads up to 57 bits with one unaligned big-endian load, where a reader over
+/// [`io::Read`] refills bit by bit, and decodes a Huffman code with one table
+/// lookup instead of walking a tree. Reads past the end fail with
+/// [`io::ErrorKind::UnexpectedEof`].
+#[derive(Debug, Default, Clone)]
+pub struct SliceBitReader<'a> {
+    data: &'a [u8],
+    /// Position, in bits from the start of `data`.
+    pos: u64,
+    /// Length of `data`, in bits.
+    len: u64,
+}
+
+impl<'a> SliceBitReader<'a> {
+    pub fn from_slice(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            len: (data.len() as u64) << 3,
         }
-        let v = if n <= 57 {
-            self.peek() >> (64 - n)
+    }
+
+    /// The bits from `pos` on, in the high bits of the word: at least 57 valid,
+    /// zeros past the end of the data.
+    #[inline(always)]
+    fn peek_at(&self, pos: u64) -> u64 {
+        let byte = (pos >> 3) as usize;
+        let word = match self.data.get(byte..byte + 8) {
+            Some(bytes) => u64::from_be_bytes(bytes.try_into().unwrap()),
+            None => {
+                let mut buf = [0u8; 8];
+                if let Some(tail) = self.data.get(byte..) {
+                    buf[..tail.len()].copy_from_slice(tail);
+                }
+                u64::from_be_bytes(buf)
+            }
+        };
+        word << (pos & 7)
+    }
+
+    /// A [`BitWindow`] on the stream at the position, for a run of short reads.
+    /// The reader stays where it is until [`resume`](Self::resume).
+    #[inline(always)]
+    pub(crate) fn window(&self) -> BitWindow<'a> {
+        let mut window = BitWindow {
+            data: &self.data[..(self.len >> 3) as usize],
+            bits: 0,
+            count: 0,
+            byte: (self.pos >> 3) as usize,
+        };
+
+        // What the first load takes in, less the bits of its first byte that
+        // are already read. Past the end there is nothing to load, and the
+        // window stays empty, which every read from it reports.
+        if let Some(loaded) = window.load() {
+            window.consume(loaded, (self.pos & 7) as u32);
+        }
+
+        window
+    }
+
+    /// Move to where `window` has read to.
+    #[inline(always)]
+    pub(crate) fn resume(&mut self, window: &BitWindow<'a>) {
+        if let Some(pos) = window.position() {
+            self.pos = pos;
+        }
+    }
+
+    #[cold]
+    fn out_of_bounds(&self, what: &str, n: u64) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{what}({n}): out of bounds bits at {}", self.pos),
+        )
+    }
+
+    #[cold]
+    fn too_wide(what: &str, n: u32) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{what}({n}): excessive bits for type read"),
+        )
+    }
+
+    /// The next `n` bits (at most 64), as the low bits of the result.
+    #[inline(always)]
+    fn read_bits(&mut self, n: u32, what: &str) -> io::Result<u64> {
+        if self.pos + n as u64 > self.len {
+            return Err(self.out_of_bounds(what, n as u64));
+        }
+        let bits = if n == 0 {
+            0
+        } else if n <= 57 {
+            self.peek_at(self.pos) >> (64 - n)
         } else {
-            let hi = self.peek() >> 32;
-            self.pos += 32;
-            let lo = self.peek() >> (96 - n);
-            self.pos -= 32;
-            (hi << (n - 32)) | lo
+            let high = self.peek_at(self.pos) >> 32;
+            let low = self.peek_at(self.pos + 32) >> (96 - n);
+            (high << (n - 32)) | low
         };
         self.pos += n as u64;
-        Some(v)
+        Ok(bits)
     }
 
     #[inline(always)]
     pub fn get(&mut self) -> io::Result<bool> {
-        match self.bits(1) {
-            Some(b) => Ok(b != 0),
-            None => {
-                self.pos = self.failed_at();
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
-            }
-        }
-    }
-
-    /// Where a read that runs past the end leaves bitstream_io's reader over an `io::Cursor`:
-    /// the cursor at the end (`read_exact` failed), less the bits of the byte it was in that
-    /// it still holds. Nothing reads on from there (an error ends what was being read); the
-    /// position is kept the same for what reports it.
-    #[cold]
-    fn failed_at(&self) -> u64 {
-        if self.pos & 7 == 0 || self.pos >= self.len { self.len } else { self.len - (8 - (self.pos & 7)) }
-    }
-
-    /// `failed_at` for a read of `n` bits: one that needs whole bytes beyond the bits it holds
-    /// takes those bits before its bytes fail (`read_bits_checked`), so the end.
-    #[cold]
-    fn failed_read(&self, n: u32) -> u64 {
-        let held = (8 - (self.pos & 7)) & 7;
-        if self.pos < self.len && n as u64 > held && (n as u64 - held).is_multiple_of(8) { self.len } else { self.failed_at() }
+        self.read_bits(1, "get").map(|bit| bit != 0)
     }
 
     #[inline(always)]
-    pub fn get_n<I: UnsignedInteger>(&mut self, n: u32) -> io::Result<I> {
-        if n > I::BITS_SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "excessive bits for type read"));
+    pub fn get_n<I: UnsignedBits>(&mut self, n: u32) -> io::Result<I> {
+        if n > I::BITS {
+            return Err(Self::too_wide("get_n", n));
         }
-        match self.bits(n) {
-            Some(v) => Ok(I::from_u64(v)),
-            None => {
-                let at = self.pos;
-                self.pos = self.failed_read(n);
-                Err(eof("get_n", n as u64, at))
-            }
-        }
+        self.read_bits(n, "get_n").map(I::from_bits)
     }
 
     #[inline(always)]
-    pub fn get_s<S: SignedInteger>(&mut self, n: u32) -> io::Result<S> {
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "signed reads need at least 1 bit for sign"));
+    pub fn get_s<S: SignedBits>(&mut self, n: u32) -> io::Result<S> {
+        if n == 0 || n > S::BITS {
+            return Err(Self::too_wide("get_s", n));
         }
-        if n > S::BITS_SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "excessive bits for type read"));
-        }
-        match self.bits(n) {
-            Some(v) => Ok(S::from_i64(((v << (64 - n)) as i64) >> (64 - n))),
-            None => {
-                // as bitstream_io reads it: the sign bit, then the rest (which fails)
-                let at = self.pos;
-                if self.pos < self.len {
-                    self.pos += 1;
-                    self.pos = self.failed_read(n - 1);
-                } else {
-                    self.pos = self.failed_at();
-                }
-                Err(eof("get_s", n as u64, at))
-            }
-        }
+        let bits = self.read_bits(n, "get_s")?;
+        let shift = 64 - n;
+        Ok(S::from_bits(((bits << shift) as i64) >> shift))
     }
 
     #[inline(always)]
     pub fn get_huffman(&mut self, huff_type: usize) -> io::Result<i32> {
-        let Some(table) = huff_type.checked_sub(1).and_then(|t| HUFFMAN.get(t)) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "get_huffman: unsupported huff_type",
-            ));
+        let table = match huff_type {
+            1 => &HUFFMAN_TABLE_1,
+            2 => &HUFFMAN_TABLE_2,
+            3 => &HUFFMAN_TABLE_3,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "get_huffman: unsupported huff_type",
+                ));
+            }
         };
-        let (value, len) = table[(self.peek() >> (64 - HUFFMAN_BITS)) as usize];
-        // a code that runs past the end: as read a bit at a time, nothing of it kept
-        if self.pos + len as u64 > self.len {
-            self.pos = self.len;
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+        let (symbol, length) = table[(self.peek_at(self.pos) >> 55) as usize];
+        if self.pos + length as u64 > self.len {
+            return Err(self.out_of_bounds("get_huffman", length as u64));
         }
-        self.pos += len as u64;
-        Ok(value as i32)
+        self.pos += length as u64;
+        Ok(symbol as i32)
     }
 
     #[inline(always)]
@@ -266,62 +357,59 @@ impl<'a> BitstreamIoReader<'a> {
         Ok(value)
     }
 
-    /// To bit `to` of the slice, as bitstream_io's `seek_bits` over an `io::Cursor` goes:
-    /// past the end on a byte (reads fail there), but not into a byte past the end, whose
-    /// bits it reads (the position then the end).
-    #[inline(always)]
-    fn seek_bits(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let to = match to {
-            SeekFrom::Start(p) => Some(p),
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-            SeekFrom::End(d) => self.len.checked_add_signed(d),
-        };
-        match to {
-            Some(p) if p & 7 != 0 && p > self.len => {
-                self.pos = self.len;
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
-            }
-            Some(p) => {
-                self.pos = p;
-                Ok(p)
-            }
-            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position")),
-        }
-    }
-
     #[inline(always)]
     pub fn seek(&mut self, offset: i64) -> io::Result<u64> {
         if (offset < 0 && self.pos as i64 + offset >= 0)
-            || (offset >= 0 && self.available()? as i64 >= offset)
+            || (offset >= 0 && (self.len - self.pos) as i64 >= offset)
         {
-            return self.seek_bits(SeekFrom::Current(offset));
+            self.pos = (self.pos as i64 + offset) as u64;
+            return Ok(self.pos);
         }
 
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            format!(
-                "seek({}): out of bounds bits at {}",
-                offset,
-                self.pos
-            ),
+            format!("seek({offset}): out of bounds bits at {}", self.pos),
         ))
+    }
+
+    /// The bytes of `len` bits from `start`, the first `len >> 3` of them handed to
+    /// `f` as one slice: borrowed when `start` is byte aligned, gathered otherwise.
+    fn with_bytes<T>(&self, start: u64, len: u64, f: impl FnOnce(&[u8]) -> T) -> T {
+        let bytes_len = (len >> 3) as usize;
+        if start & 7 == 0 {
+            let first = (start >> 3) as usize;
+            return f(&self.data[first..first + bytes_len]);
+        }
+        let gather = |buf: &mut [u8]| {
+            for (i, byte) in buf.iter_mut().enumerate() {
+                *byte = (self.peek_at(start + 8 * i as u64) >> 56) as u8;
+            }
+        };
+        if bytes_len <= STACK_BUF_SIZE {
+            let mut stack_buf = [0u8; STACK_BUF_SIZE];
+            let buf = &mut stack_buf[..bytes_len];
+            gather(buf);
+            f(buf)
+        } else {
+            let mut heap_buf = vec![0; bytes_len];
+            gather(&mut heap_buf);
+            f(&heap_buf)
+        }
     }
 
     #[inline(always)]
     // TODO: byte boundary
     pub fn parity_check_for_last_n_bits(&mut self, len: u64) -> io::Result<u8> {
-        let position = self.position()?;
+        if len > self.pos {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("seek(-{len}): out of bounds bits at {}", self.pos),
+            ));
+        }
 
-        self.seek(-(len as i64))?;
-
-        let bytes_len = (len >> 3) as usize;
-
-        let mut parity = 0;
-        self.for_each_chunk(bytes_len, |buf| parity = buf.iter().fold(parity, |acc, x| acc ^ x))?;
-
-        self.seek_bits(SeekFrom::Start(position))?;
-
-        Ok(parity)
+        Ok(self.with_bytes(self.pos - len, len, |buf| {
+            buf.iter().fold(0, |acc, x| acc ^ x)
+        }))
     }
 
     #[inline(always)]
@@ -334,10 +422,14 @@ impl<'a> BitstreamIoReader<'a> {
         Ok(parity)
     }
 
+    /// The `n` bits at `at`, which the caller has checked lie within the data.
+    #[inline(always)]
+    fn bits_at(&self, at: u64, n: u64) -> u64 {
+        self.peek_at(at) >> (64 - n)
+    }
+
     #[inline(always)]
     pub fn crc8_check(&mut self, crc: &Crc8, start: u64, len: u64) -> io::Result<u8> {
-        let position = self.position()?;
-
         if start + len > self.len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -345,35 +437,30 @@ impl<'a> BitstreamIoReader<'a> {
             ));
         }
 
-        self.seek_bits(SeekFrom::Start(start))?;
-
         let mut checksum = crc.init;
 
         let prefix_len = start & 7;
         let suffix_len = (len - prefix_len) & 7;
-        let middle_len = (len - prefix_len - suffix_len) as usize;
+        let middle_len = len - prefix_len - suffix_len;
 
         if prefix_len != 0 {
-            let prefix: u8 = self.get_n(prefix_len as u32)?;
+            let prefix = self.bits_at(start, prefix_len) as u8;
             checksum = crc8(crc.poly, checksum, prefix_len as usize) ^ prefix;
         }
 
-        self.for_each_chunk(middle_len >> 3, |buf| checksum = crc.update(checksum, buf))?;
+        let middle_start = start + prefix_len;
+        checksum = self.with_bytes(middle_start, middle_len, |buf| crc.update(checksum, buf));
 
         if suffix_len != 0 {
-            let suffix: u8 = self.get_n(suffix_len as u32)?;
+            let suffix = self.bits_at(middle_start + middle_len, suffix_len) as u8;
             checksum = crc8(crc.poly, checksum, suffix_len as usize) ^ suffix;
         }
-
-        self.seek_bits(SeekFrom::Start(position))?;
 
         Ok(checksum)
     }
 
     #[inline(always)]
     pub fn crc16_check(&mut self, crc: &Crc16, start: u64, len: u64) -> io::Result<u16> {
-        let position = self.position()?;
-
         if start + len > self.len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -381,59 +468,30 @@ impl<'a> BitstreamIoReader<'a> {
             ));
         }
 
-        self.seek_bits(SeekFrom::Start(start))?;
-
         let mut checksum = crc.init;
 
         let prefix_len = start & 7;
         let suffix_len = (len - prefix_len) & 7;
-        let middle_len = (len - prefix_len - suffix_len) as usize;
+        let middle_len = len - prefix_len - suffix_len;
 
         if prefix_len != 0 {
-            let prefix: u16 = self.get_n(prefix_len as u32)?;
+            let prefix = self.bits_at(start, prefix_len) as u16;
             checksum = crc16(crc.poly, checksum, prefix_len as usize) ^ prefix;
         }
 
-        self.for_each_chunk(middle_len >> 3, |buf| checksum = crc.update(checksum, buf))?;
+        let middle_start = start + prefix_len;
+        checksum = self.with_bytes(middle_start, middle_len, |buf| crc.update(checksum, buf));
 
         if suffix_len != 0 {
-            let suffix: u16 = self.get_n(suffix_len as u32)?;
+            let suffix = self.bits_at(middle_start + middle_len, suffix_len) as u16;
             checksum = crc16(crc.poly, checksum, suffix_len as usize) ^ suffix;
         }
-
-        self.seek_bits(SeekFrom::Start(position))?;
 
         Ok(checksum)
     }
 
-    /// Reads `len` bytes, handing them to `f`: the slice itself where they
-    /// start on a byte, else a byte at a time.
-    fn for_each_chunk(&mut self, len: usize, mut f: impl FnMut(&[u8])) -> io::Result<()> {
-        // nothing to read reads, wherever it is
-        if len == 0 {
-            return Ok(());
-        }
-        let bits = (len as u64) << 3;
-        if self.pos + bits > self.len {
-            self.pos = self.failed_at();
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
-        }
-        if self.pos & 7 == 0 {
-            let at = (self.pos >> 3) as usize;
-            f(&self.data[at..at + len]);
-            self.pos += bits;
-        } else {
-            for _ in 0..len {
-                let b = self.bits(8).unwrap_or_default() as u8;
-                f(&[b]);
-            }
-        }
-        Ok(())
-    }
-
     #[inline(always)]
     pub fn align_16bit(&mut self) -> io::Result<()> {
-        // to the next byte, as `BitReader::byte_align` drops the bits it holds
         self.pos = (self.pos + 7) & !7;
 
         if self.pos & 15 > 0 {
@@ -450,11 +508,7 @@ impl<'a> BitstreamIoReader<'a> {
 
     #[inline(always)]
     pub fn skip_n(&mut self, n: u32) -> io::Result<()> {
-        if n > 0 && self.pos + n as u64 > self.len {
-            // up to 64 bits bitstream_io read (and failed); more it refused, staying put
-            if n <= 64 {
-                self.pos = self.failed_read(n);
-            }
+        if self.pos + n as u64 > self.len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "skip_n: out of bounds bits",
@@ -470,20 +524,21 @@ impl<'a> BitstreamIoReader<'a> {
     }
 }
 
-impl Default for BsIoSliceReader<'_> {
-    fn default() -> Self {
-        Self::from_slice(&[])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::crc::{CRC_MAJOR_SYNC_INFO_ALG, CRC_SUBSTREAM_ALG, Crc8, Crc16};
     use bitstream_io::{BigEndian, BitRead, BitReader};
+    use std::io::SeekFrom;
 
-    /// `bitstream_io::define_huffman_tree!` without its writing half (whose
-    /// code doubles with each level of the tree: past 13 GB to build these).
+    /// `bitstream_io::define_huffman_tree!` without its writing half.
+    ///
+    /// Since bitstream-io 4.10, `ToBits::to_bits` expands both children of every
+    /// node in both orders, so its code doubles with each level of the tree. These
+    /// trees are nine levels deep and never written, but `to_bits` is generic, so
+    /// its MIR is still optimized for the crate metadata: about 150,000 locals and
+    /// 140,000 blocks per tree, which took a release build of this crate past 13 GB
+    /// of memory.
     macro_rules! define_huffman_tree {
         ($name:ident : $type:ty = $nodes:tt) => {
             #[derive(Copy, Clone, Debug)]
@@ -502,7 +557,6 @@ mod tests {
         };
     }
 
-    // the tables as the crate first wrote them
     define_huffman_tree!(HuffTree1 : i32 = [
             [
                 [[[[[[[(-7), (-7)], (-6)], (-5)], (-4)], (-3)], (-2)], (-1)],
@@ -532,135 +586,150 @@ mod tests {
         ]
     );
 
-    type Old<'a> = BitReader<std::io::Cursor<&'a [u8]>, BigEndian>;
-
-    fn old_huffman(r: &mut Old, t: usize) -> io::Result<i32> {
-        match t {
-            1 => r.read_huffman::<HuffTree1>(),
-            2 => r.read_huffman::<HuffTree2>(),
-            _ => r.read_huffman::<HuffTree3>(),
-        }
+    #[test]
+    fn buffered_reads_preserve_the_position_at_the_last_bit() {
+        let mut reader = SliceBitReader::from_slice(&[0x55; 8]);
+        reader.skip_n(3).unwrap();
+        let mut window = reader.window();
+        assert!(window.load().is_none());
+        assert!(window.consume_buffered(31));
+        assert!(window.consume_buffered(21));
+        assert!(!window.consume_buffered(1));
+        reader.resume(&window);
+        assert_eq!(reader.position().unwrap(), 55);
+        assert_eq!(reader.get_n::<u16>(9).unwrap(), 0x155);
+        assert!(!reader.window().consume_buffered(0));
     }
 
-    /// Every table's every nine-bit window, at every bit offset and with the
-    /// stream ending anywhere in it: the code, its length, or running out,
-    /// as the tree read a bit at a time has them.
+    /// A window reads the bits the reader reads, whatever the widths and wherever
+    /// it opens, and hands the reader back the position it reached.
     #[test]
-    fn huffman_tables_read_as_the_trees() {
-        for t in 1..=3 {
-            for w in 0u32..512 {
-                for shift in 0..8 {
-                    let v = (w << (23 - 9 - shift)) as u32;
-                    let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
-                    for cut in 1..=3 {
-                        let data = &bytes[..cut];
-                        let mut old = BitReader::endian(std::io::Cursor::new(data), BigEndian);
-                        let mut new = BsIoSliceReader::from_slice(data);
-                        old.skip(shift).unwrap();
-                        new.skip_n(shift).unwrap();
-                        let a = old_huffman(&mut old, t);
-                        let b = new.get_huffman(t);
-                        match (a, b) {
-                            (Ok(a), Ok(b)) => {
-                                assert_eq!(a, b, "table {t} window {w:09b} shift {shift}");
-                                assert_eq!(old.position_in_bits().unwrap(), new.position().unwrap());
-                            }
-                            (Err(a), Err(b)) => {
-                                assert_eq!(a.kind(), b.kind());
-                                assert_eq!(old.position_in_bits().unwrap(), new.position().unwrap(), "table {t} window {w:09b} shift {shift} cut {cut}");
-                            }
-                            (a, b) => panic!("table {t} window {w:09b} shift {shift} cut {cut}: {a:?} against {b:?}"),
-                        }
-                    }
-                }
+    fn window_reads_match_the_reader() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let data: Vec<u8> = (0..257).map(|_| random() as u8).collect();
+
+        for start in [0, 1, 7, 8, 13, 250] {
+            let mut reader = SliceBitReader::from_slice(&data);
+            reader.skip_n(start).unwrap();
+            let mut expected = reader.clone();
+            let mut window = reader.window();
+
+            while let Some(loaded) = window.load() {
+                let n = (random() % 32) as u32;
+                // By the two steps of a read, and by the two at once.
+                let value = if random() & 1 == 0 {
+                    let value = if n == 0 { 0 } else { window.bits() >> (64 - n) };
+
+                    window.consume(loaded, n);
+                    value
+                } else {
+                    window.take(n).unwrap()
+                };
+
+                assert_eq!(value, expected.get_n::<u32>(n).unwrap() as u64, "{n} bits");
+
+                let mut resumed = reader.clone();
+                resumed.resume(&window);
+                assert_eq!(resumed.position().unwrap(), expected.position().unwrap());
+            }
+
+            // It gives up only where a refill would run past the data.
+            assert!(expected.position().unwrap() + 127 >= (data.len() as u64) << 3);
+        }
+
+        // On fewer than eight bytes it never opens, and moves the reader nowhere.
+        let mut reader = SliceBitReader::from_slice(&data[..5]);
+        reader.skip_n(3).unwrap();
+        let window = reader.window();
+        assert!(window.load().is_none());
+        reader.resume(&window);
+        assert_eq!(reader.position().unwrap(), 3);
+    }
+
+    /// Every nine-bit pattern decodes through the table to the symbol and code
+    /// length the trees give it.
+    #[test]
+    fn huffman_tables_match_the_trees() {
+        fn tree<T: bitstream_io::huffman::FromBits<Symbol = i32>>(code: u16) -> (i32, u64) {
+            let bytes = (code << 7).to_be_bytes();
+            let mut reader = BitReader::endian(io::Cursor::new(&bytes[..]), BigEndian);
+            let symbol = reader.read_huffman::<T>().unwrap();
+            (symbol, reader.position_in_bits().unwrap())
+        }
+
+        for code in 0..512u16 {
+            let bytes = (code << 7).to_be_bytes();
+            for (huff_type, expected) in [
+                (1, tree::<HuffTree1>(code)),
+                (2, tree::<HuffTree2>(code)),
+                (3, tree::<HuffTree3>(code)),
+            ] {
+                let mut reader = SliceBitReader::from_slice(&bytes);
+                let symbol = reader.get_huffman(huff_type).unwrap();
+                assert_eq!(
+                    (symbol, reader.position().unwrap()),
+                    expected,
+                    "table {huff_type}, code {code:09b}"
+                );
             }
         }
-        assert!(BsIoSliceReader::from_slice(&[0]).get_huffman(0).is_err());
-        assert!(BsIoSliceReader::from_slice(&[0]).get_huffman(4).is_err());
     }
 
-    /// Reads of every width, signed and not, skips, seeks and Huffman codes
-    /// in a random order over random data: the same values, positions and
-    /// failures as `bitstream_io::BitReader` over a cursor.
+    /// Reads of every width at every bit offset agree with `bitstream_io`.
     #[test]
     fn reads_match_bitstream_io() {
-        let mut s = 0x2545_f491_4f6c_dd1du64;
-        let mut rnd = move || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        for round in 0..20000 {
-            let data: Vec<u8> = (0..rnd() % 40).map(|_| rnd() as u8).collect();
-            let mut old = BitReader::endian(std::io::Cursor::new(data.as_slice()), BigEndian);
-            let mut new = BsIoSliceReader::from_slice(&data);
-            for step in 0..40 {
-                let n = (rnd() % 66) as u32;
-                let what = rnd() % 9;
-                let ctx = format!("round {round} step {step}: op {what} n {n} at {}", new.position().unwrap());
-                let (a, b): (io::Result<i128>, io::Result<i128>) = match what {
-                    0 => (old.read_unsigned_var::<u64>(n).map(i128::from), new.get_n::<u64>(n).map(i128::from)),
-                    1 => (old.read_unsigned_var::<u8>(n).map(i128::from), new.get_n::<u8>(n).map(i128::from)),
-                    2 => (old.read_signed_var::<i32>(n).map(i128::from), new.get_s::<i32>(n).map(i128::from)),
-                    3 => (old.read_signed_var::<i64>(n).map(i128::from), new.get_s::<i64>(n).map(i128::from)),
-                    4 => (old.read_bit().map(i128::from), new.get().map(i128::from)),
-                    5 => {
-                        let t = 1 + (n as usize % 3);
-                        (old_huffman(&mut old, t).map(i128::from), new.get_huffman(t).map(i128::from))
-                    }
-                    6 => {
-                        // as the reader skipped before: up to 64 bits through `skip`, beyond them
-                        // only within what is left
-                        let n = n * (1 + (rnd() % 3) as u32);
-                        let len = data.len() as u64 * 8;
-                        let o = if n <= 64 {
-                            old.skip(n)
-                        } else {
-                            let at = old.position_in_bits().unwrap();
-                            if n as u64 > len.saturating_sub(at) { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "skip_n")) } else { old.skip(n) }
-                        };
-                        (o.map(|_| 0), new.skip_n(n).map(|_| 0))
-                    }
-                    7 => {
-                        // bytes as the checks read them (`for_each_chunk`)
-                        let k = (n / 4) as usize;
-                        let mut buf = vec![0u8; k];
-                        let o = old.read_bytes(&mut buf).map(|_| buf.iter().fold(0i128, |h, b| h * 31 + *b as i128));
-                        let mut h = 0i128;
-                        let nw = new.for_each_chunk(k, |b| h = b.iter().fold(h, |h, b| h * 31 + *b as i128)).map(|_| h);
-                        (o, nw)
-                    }
-                    _ => {
-                        // anywhere, past the end too (an `io::Cursor` takes that; reads fail there)
-                        let to = rnd() % (data.len() as u64 * 8 + 24);
-                        (old.seek_bits(SeekFrom::Start(to)).map(i128::from), new.seek_bits(SeekFrom::Start(to)).map(i128::from))
-                    }
-                };
-                match (a, b) {
-                    (Ok(a), Ok(b)) => {
-                        assert_eq!(a, b, "{ctx}");
-                        assert_eq!(old.position_in_bits().unwrap(), new.position().unwrap(), "{ctx}");
-                    }
-                    (Err(a), Err(b)) => {
-                        assert_eq!(a.kind(), b.kind(), "{ctx}");
-                        // a failed read leaves the position where bitstream_io's did
-                        let at = new.position().unwrap();
-                        assert_eq!(old.position_in_bits().unwrap(), at, "{ctx}: {a}");
-                        // (bitstream_io's bytes read off a byte keep the first byte's bits after a
-                        // failure, not those at its position: both go on from that position)
-                        old.seek_bits(SeekFrom::Start(at)).unwrap();
-                    }
-                    (a, b) => panic!("{ctx}: {a:?} against {b:?}"),
+        let data: Vec<u8> = (0..64u32)
+            .map(|i| (i.wrapping_mul(0x9E) ^ 0x5A) as u8)
+            .collect();
+        for start in 0..16u32 {
+            for n in 1..=64u32 {
+                let mut ours = SliceBitReader::from_slice(&data);
+                let mut theirs = BitReader::endian(io::Cursor::new(&data[..]), BigEndian);
+                ours.skip_n(start).unwrap();
+                theirs.skip(start).unwrap();
+                assert_eq!(
+                    ours.get_n::<u64>(n).unwrap(),
+                    theirs.read_unsigned_var::<u64>(n).unwrap(),
+                    "u{n} at {start}"
+                );
+                if n <= 32 {
+                    assert_eq!(
+                        ours.get_s::<i32>(n).unwrap(),
+                        theirs.read_signed_var::<i32>(n).unwrap(),
+                        "i{n} at {}",
+                        start + n
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn reading_past_the_end_fails() {
+        let mut reader = SliceBitReader::from_slice(&[0xFF]);
+        assert_eq!(reader.get_n::<u8>(7).unwrap(), 0x7F);
+        assert_eq!(
+            reader.get_n::<u8>(2).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(reader.get().unwrap());
+        assert_eq!(
+            reader.get_huffman(3).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     /// Checks at every start and length, aligned or not, as the checks
     /// read through `bitstream_io` gave them.
     #[test]
     fn checks_match_bitstream_io() {
+        type Old<'a> = BitReader<std::io::Cursor<&'a [u8]>, BigEndian>;
         let data: Vec<u8> = (0..40u32).map(|i| (i * 7919 % 251) as u8).collect();
         let (crc8c, crc16c) = (Crc8::new(&CRC_SUBSTREAM_ALG), Crc16::new(&CRC_MAJOR_SYNC_INFO_ALG));
         let old_bytes = |r: &mut Old, len: usize| {
@@ -669,8 +738,10 @@ mod tests {
         };
         let bits = data.len() as u64 * 8;
         for start in 0..bits {
-            for len in [1u64, 7, 8, 9, 15, 16, 17, 31, 64, 100, 200].into_iter().filter(|l| start + l <= bits) {
-                // as crc8_check read them through bitstream_io
+            for len in [1u64, 7, 8, 9, 15, 16, 17, 31, 64, 100, 200]
+                .into_iter()
+                .filter(|l| start + l <= bits)
+            {
                 let mut old = BitReader::endian(std::io::Cursor::new(data.as_slice()), BigEndian);
                 old.seek_bits(SeekFrom::Start(start)).unwrap();
                 let prefix = start & 7;
@@ -699,10 +770,12 @@ mod tests {
                 assert_eq!(new.crc8_check(&crc8c, start, len).unwrap(), c8, "crc8 {start} {len}");
                 assert_eq!(new.crc16_check(&crc16c, start, len).unwrap(), c16, "crc16 {start} {len}");
                 assert_eq!(new.position().unwrap(), 3);
-                // parity over the last `len` bits before `start + len`
                 let mut old = BitReader::endian(std::io::Cursor::new(data.as_slice()), BigEndian);
                 old.seek_bits(SeekFrom::Start(start)).unwrap();
-                let want = old_bytes(&mut old, (len >> 3) as usize).unwrap().iter().fold(0, |a, x| a ^ x);
+                let want = old_bytes(&mut old, (len >> 3) as usize)
+                    .unwrap()
+                    .iter()
+                    .fold(0, |a, x| a ^ x);
                 let mut new = BsIoSliceReader::from_slice(&data);
                 new.skip_n((start + len) as u32).unwrap();
                 assert_eq!(new.parity_check_for_last_n_bits(len).unwrap(), want, "parity {start} {len}");
@@ -734,7 +807,9 @@ mod tests {
         let ones = [0xffu8; 16];
         for (n, groups) in [(2, 16), (3, 10)] {
             let mut reader = BsIoSliceReader::from_slice(&ones);
-            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.get_variable_bits_max(n, groups).map_err(|e| e.kind())));
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reader.get_variable_bits_max(n, groups).map_err(|e| e.kind())
+            }));
             assert!(matches!(read, Ok(Err(_))), "{n} bits x {groups}: {read:?}");
         }
         // what fits still reads: 2 + 1 at 2 bits

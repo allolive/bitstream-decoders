@@ -32,6 +32,8 @@ Changed:
 - `src/dcadec/core.rs`: a dual-mono frame puts its two channels on L and R;
   the dynamic-range byte is stepped over when DYNF is set; bounded buffers;
   the XCH unit tests read the tone fixture from `tests/fixtures`.
+- `src/dcadec/exss.rs`: 12-bit XLL-X navigation offset mask (`0x01ff_e000`,
+  up to 16,380 bytes) so blocks at ≥ 8,192 bytes (`0x19…`) are not dropped.
 - `src/dcadec/mod.rs`: the two NEON modules declared (aarch64).
 - `src/dcadec/synth.rs`: dispatch to the NEON QMF synthesis and LFE FIR; a
   frame failing after its core keeps the filter bank's size; a 128x

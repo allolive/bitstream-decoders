@@ -586,8 +586,8 @@ impl ExssAsset {
 /// otherwise reserved asset-descriptor tail.
 ///
 /// Observed syntax across the corpus:
-///   8-bit marker `0x18`, 11-bit `offset / 4`, 13 zero bits,
-///   15-bit marker `0x4514`, 11-bit `(size - 24) / 4`, 6 zero bits.
+///   7-bit marker `0x18 >> 1`, 12-bit `offset / 4` (blocks ≥ 8,192 bytes set bit 24: `0x19…`),
+///   13 zero bits, 15-bit marker `0x4514`, 11-bit `(size - 24) / 4`, 6 zero bits.
 /// The size field's eleventh bit overlaps what reads as the last bit of a
 /// 16-bit `0x8a28` marker: blocks over 4,116 bytes set it (`0x8a29…`).
 fn parse_xll_x_navigation(tail: &[u8]) -> Option<(usize, usize)> {
@@ -595,7 +595,7 @@ fn parse_xll_x_navigation(tail: &[u8]) -> Option<(usize, usize)> {
     let word = u64::from_be_bytes(bytes);
     let high = (word >> 32) as u32;
     let low = word as u32;
-    const OFFSET_FIELD_MASK: u32 = 0x00ff_e000;
+    const OFFSET_FIELD_MASK: u32 = 0x01ff_e000;
     const SIZE_FIELD_MASK: u32 = 0x0001_ffc0;
     if high & !OFFSET_FIELD_MASK != 0x1800_0000 || low & !SIZE_FIELD_MASK != 0x8a28_0000 {
         return None;
@@ -741,5 +741,14 @@ mod tests {
         );
         assert!(frames >= 100, "demux desynced after {frames} frames");
         assert!(xll_max > xll_min, "XLL sizes should vary (PBR)");
+    }
+
+    #[test]
+    fn parses_xll_x_navigation_word_with_twelve_offset_bits() {
+        // Offset 8,200 bytes (2050 * 4 -> sets bit 24, high byte 0x19), size 100 bytes ((100-24)/4 = 19).
+        let high: u32 = 0x1800_0000 | ((8200u32 / 4) << 13);
+        let low: u32 = 0x8a28_0000 | (((100u32 - 24) / 4) << 6);
+        let tail = ((u64::from(high) << 32) | u64::from(low)).to_be_bytes();
+        assert_eq!(parse_xll_x_navigation(&tail), Some((8200, 100)));
     }
 }

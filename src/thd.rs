@@ -98,6 +98,9 @@ pub struct Decoding {
     pub oamd_errors: u64,
     /// The stream's dialogue normalisation, from the last major sync.
     pub dialnorm: Option<u8>,
+    /// Latest TrueHD bitstream DRC gains in dB (`line` and `heavy`/RF), updated per access unit.
+    drc_line_db: f32,
+    drc_rf_db: f32,
     /// The last major sync's substreams (4: an object presentation), and the object metadata
     /// payloads read.
     pub substreams: usize,
@@ -124,6 +127,8 @@ impl Default for Decoding {
             meta: Meta::default(),
             oamd_errors: 0,
             dialnorm: None,
+            drc_line_db: 0.0,
+            drc_rf_db: 0.0,
             substreams: 0,
             payloads: 0,
             presentation: 0,
@@ -157,6 +162,8 @@ impl Decoding {
         self.decoder.reset_for_next_major_sync();
         // the timing branches the parser keeps for a conformance report, never read here
         self.parser.clear_branches();
+        self.drc_line_db = 0.0;
+        self.drc_rf_db = 0.0;
     }
 
     /// From the next major sync, `want` (now, after a restart: that is the next unit found).
@@ -170,7 +177,18 @@ impl Decoding {
         self.parser.reset_for_next_major_sync();
         self.parser.clear_branches();
         self.decoder.reset_for_next_major_sync();
+        self.drc_line_db = 0.0;
+        self.drc_rf_db = 0.0;
         self.configure();
+    }
+
+    /// Latest TrueHD bitstream DRC gain in dB for `mode` (`0` = off, `1` = line, `2` = RF/heavy).
+    pub fn drc_db(&self, mode: u8) -> f32 {
+        match mode {
+            1 => self.drc_line_db,
+            2 => self.drc_rf_db,
+            _ => 0.0,
+        }
     }
 
     /// The next unit, decoded. `waited`: the object presentation's first metadata is
@@ -243,6 +261,35 @@ impl Decoding {
         };
         if let Some(n) = dialnorm(&a, p) {
             self.dialnorm = Some(n);
+        }
+        // Extract latest TrueHD line & heavy (RF) DRC gain updates from the decoded substream.
+        // Scale factors per MLP/TrueHD spec (matching truehd::structs::channel):
+        //   line:  2^(drc_gain_update / 64)       -> step = 20*log10(2)/64 ≈ 0.09407 dB
+        //   heavy: 2^(heavy_drc_gain_update / 32) -> step = 20*log10(2)/32 ≈ 0.18814 dB
+        // Extract latest TrueHD line & heavy (RF) DRC gain updates from the decoded substream.
+        // Scale factors per MLP/TrueHD spec (matching truehd::structs::channel):
+        //   line startup:  2^(drc_start_up_gain / 16)       -> step = 20*log10(2)/16
+        //   heavy startup: 2^(heavy_drc_start_up_gain / 4)  -> step = 20*log10(2)/4
+        //   line update:   2^(drc_gain_update / 64)         -> step = 20*log10(2)/64
+        //   heavy update:  2^(heavy_drc_gain_update / 32)   -> step = 20*log10(2)/32
+        const DB_PER_OCTAVE: f32 = 6.020_599_9;
+        if let Some(cm) = a.major_sync_info.as_ref().and_then(|m| m.channel_meaning.fba()) {
+            self.drc_line_db = (cm.drc_start_up_gain as f32 * (DB_PER_OCTAVE / 16.0)).clamp(-24.0, 12.0);
+            self.drc_rf_db = (cm.heavy_drc_start_up_gain as f32 * (DB_PER_OCTAVE / 4.0)).clamp(-24.0, 12.0);
+        }
+        let idx = p.min(a.substream_directory.len().saturating_sub(1));
+        let sd = &a.substream_directory[idx];
+        if sd.extra_substream_word {
+            self.drc_line_db = (sd.drc_gain_update as f32 * (DB_PER_OCTAVE / 64.0)).clamp(-24.0, 12.0);
+        }
+        if let Some(ss) = a.substream_segment.get(p).or_else(|| a.substream_segment.first()) {
+            for blk in &ss.block {
+                if let Some(rh) = blk.restart_header.as_ref()
+                    && rh.heavy_drc_present
+                {
+                    self.drc_rf_db = (rh.heavy_drc_gain_update as f32 * (DB_PER_OCTAVE / 32.0)).clamp(-24.0, 12.0);
+                }
+            }
         }
         self.presentation = p;
         for o in &self.oamd {

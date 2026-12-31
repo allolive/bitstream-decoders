@@ -26,6 +26,8 @@ pub struct Header {
     pub bsid: u8,
     /// Dialogue level, 1 to 31 (-dBFS); 0 is reserved.
     pub dialnorm: u8,
+    /// Heavy compression gain word (`compr`, ETSI TS 102 366 §4.4.2.9), if present.
+    pub compr: Option<u8>,
     pub chanmap: Option<u16>,
     /// `flag_ec3_extension_type_a` and `complexity_index_type_a` from addbsi.
     pub extension_a: Option<u8>,
@@ -43,6 +45,14 @@ impl Header {
     /// AC-3, not E-AC-3.
     pub fn ac3(&self) -> bool {
         self.bsid <= 10
+    }
+
+    /// Converts an 8-bit E-AC-3 `compr` word (ETSI TS 102 366 Table 4.18) to gain in dB:
+    /// top 4 bits = signed 6.02 dB shift (`-8..+7`), bottom 4 bits = linear mantissa `1.0..1.9375`.
+    pub fn compr_gain_db(c: u8) -> f32 {
+        let shift = ((c as i8) >> 4) as i32;
+        let mant = (0x10 | (c & 0x0f)) as f32 / 16.0;
+        (20.0 * mant.log10() + shift as f32 * 6.020_599_9).clamp(-24.0, 12.0)
     }
 
     /// A frame's length from its first six bytes (sync, then the E-AC-3 frame
@@ -90,6 +100,7 @@ impl Header {
             lfeon,
             bsid,
             dialnorm: 0,
+            compr: None,
             chanmap: None,
             extension_a: None,
         };
@@ -99,7 +110,7 @@ impl Header {
         }
         h.dialnorm = b.get(5)? as u8;
         if b.bit()? {
-            b.skip(8)?; // compr
+            h.compr = Some(b.get(8)? as u8);
         }
         if acmod == 0 {
             b.skip(5)?;
@@ -180,6 +191,7 @@ impl Header {
         }
         let lfeon = b.bit()?;
         let dialnorm = b.get(5)? as u8;
+        let compr = if b.bit()? { Some(b.get(8)? as u8) } else { None };
         Ok(Header {
             strmtyp: 0,
             substreamid: 0,
@@ -190,6 +202,7 @@ impl Header {
             lfeon,
             bsid,
             dialnorm,
+            compr,
             chanmap: None,
             extension_a: None,
         })

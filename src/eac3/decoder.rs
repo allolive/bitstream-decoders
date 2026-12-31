@@ -137,6 +137,8 @@ pub struct Decoder<C: Core> {
     /// for their room: nothing of a JOC frame is allocated per frame.
     emdf: emdf::Payloads,
     joc: Joc,
+    /// Latest E-AC-3 `compr` DRC gain in dB (0.0 when no `compr` word was present).
+    drc_rf_db: f32,
 }
 
 /// JOC frames played as objects without any metadata yet (128 ms) before
@@ -183,6 +185,7 @@ impl<C: Core> Decoder<C> {
             oamd_spare: Vec::with_capacity(ObjectAudioMetadataPayload::SPARE_MOST),
             emdf: emdf::Payloads::default(),
             joc: Joc::with_room(),
+            drc_rf_db: 0.0,
         }
     }
 
@@ -198,7 +201,17 @@ impl<C: Core> Decoder<C> {
         self.has_joc = false;
         self.elements.clear();
         self.last = None;
+        self.drc_rf_db = 0.0;
         (self.oamd_seen, self.waiting, self.joc_missing) = (false, 0, 0);
+    }
+
+    /// Latest E-AC-3 bitstream DRC gain in dB (`0` = off, `1` = line, `2` = RF).
+    pub fn drc_db(&self, mode: u8) -> f32 {
+        match mode {
+            1 => (self.drc_rf_db * 0.5).clamp(-12.0, 6.0),
+            2 => self.drc_rf_db,
+            _ => 0.0,
+        }
     }
 
     /// The sound it holds of the frames before is gone (back from a seek):
@@ -250,6 +263,7 @@ impl<C: Core> Decoder<C> {
         let n = f.samples();
         let h = f.independent();
         let (rate, dialnorm) = (h.sample_rate, h.dialnorm);
+        self.drc_rf_db = h.compr.map_or(0.0, super::frame::Header::compr_gain_db);
         // AC-3 alone; an AC-3 syncframe with dependent substreams after it is
         // independent substream 0 of an E-AC-3 bit stream (TS 102 366
         // E.1.3.1.2), and the last of them carries the stream's JOC (TS 103 420 8.2)

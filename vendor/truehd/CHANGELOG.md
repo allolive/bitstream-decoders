@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Parser::set_tolerant_residuals` and `Decoder::set_tolerant_residuals` let a player read a single-substream mono or stereo stream whose uncoded residuals take 25 bits, or whose first filter is one null tap with a `coeff_q` of 0. Both are off by default and do nothing below the `Error` fail level; set both, and `Parser::used_tolerant_residuals` says whether the stream needed it. The samples decoded still have to fit 24 bits and pass the lossless check
+- The `simd` feature, off by default, runs the prediction filters four channels at a time with AVX2 and eight with AVX-512, applies a lossless matrix of five coefficients or more a row at a time with AVX2, and puts the output channels of six or more in their places a row at a time with AVX-512, on the x86-64 processors that have them, found at run time. `Decoder::kernel` says which a decoder runs and `Decoder::limit_kernel` holds it to a narrower one. The output is unchanged. The feature brings `unsafe` into the crate and needs Rust 1.89; without it the crate is as it was, and needs 1.88
+
+### Changed
+- Parsing reads an uncoded residual of 23 or 24 bits through the word it carries from one sample to the next, as it does a shorter one, instead of through the general reader. The output is unchanged
+- Parsing reads a block's samples a row at a time, at widths settled once for the block, where the block has one or two channels, or where its channels at either end carry no bits. The output is unchanged
+- Decoding copies the channels a substream takes from the one before it a row at a time where there are two, four, six or eight of them. The output is unchanged
+
+## [0.9.0] - 2026-12-12
+
+### Added
+- **BREAKING**: `DecodedAccessUnit::gap_before` gives the samples missing ahead of an access unit whose restart header dates it up to 75 ms past the end of the one before, as a remux leaves where it dropped an access unit at a seamless branch, or damage where it cost the stream a few. It is 0 at a fresh decoder and where `substream_info` changes. A join of unrelated streams can read the same by chance, so filling the time is the caller's choice. Code that builds a `DecodedAccessUnit` from its fields needs the new one (#51, by @harletty)
+- `Decoder::decode_presentation_into` decodes into a `DecodedAccessUnit` the caller keeps, which `Default` now gives, instead of building one for every access unit: it writes every field as `decode_presentation` returns it and reuses the vectors. A caller that decodes a whole stream holds one result for it
+- `Parser::parse_into` parses into an `AccessUnit` the caller keeps instead of building one for every frame, and reuses its blocks and their sample rows. A caller that holds one for the stream parses without allocating once the stream is under way
+
+### Changed
+- **BREAKING**: `DecoderSubstreamState` no longer has the `bypassed_lsb`, `block_data` and `block_rows` fields, since the decoder now reads a block's samples from the `Block` itself. `Decoder::decode_presentation` builds its result directly instead of cloning it out of a boxed array of every presentation
+- **BREAKING**: `BsIoSliceReader` is now an alias of `SliceBitReader`, a reader over the slice itself, and its `get_n` and `get_s` take the `UnsignedBits` and `SignedBits` traits instead of `bitstream_io`'s
+- **BREAKING**: `BitstreamIoReader` and `utils::buffer_pool` are removed. Nothing in the crate read through the first or took a buffer from the second any more, and `bitstream-io` is now only a test dependency of this crate
+- Decoding applies each lossless matrix to a whole block at a time, with only the coefficients that are not zero. The output is unchanged
+- Parsing builds a block and its header where they live instead of copying them there. The output is unchanged
+- Parsing reads a block's samples through a word it carries from one sample to the next. The output is unchanged
+- **BREAKING**: `Block::bypassed_lsb` holds `u8` rows instead of `i32` ones, as the bits a matrix bypasses fit one. Index it as before
+- Decoding no longer interpolates a lossless matrix whose coefficients hold still over the access unit, as most of those of an object substream do. The output is unchanged
+- Parsing settles once per block which matrices of a substream with bypass counts bypass any bits, as it did for one with bypass flags. The output is unchanged
+- `Extractor` copies an access unit once into the `Frame` it returns, instead of into a 64 KiB vector first and from there into the frame
+- Decoding runs the prediction filters of a channel at the orders they have instead of at twelve coefficients each. The output is unchanged
+
 ## [0.8.1] - 2026-12-03
 
 ### Changed

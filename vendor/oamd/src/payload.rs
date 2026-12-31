@@ -812,7 +812,7 @@ impl ObjectBasicInfo {
             reader.get_n(2)?
         };
 
-        if obj_basic_info_bits & 1 != 0 {
+        if obj_basic_info_bits & 2 != 0 {
             let prev_object_gain = if object_index == 0 {
                 0
             } else {
@@ -837,7 +837,7 @@ impl ObjectBasicInfo {
             };
         }
 
-        if obj_basic_info_bits & 2 != 0 {
+        if obj_basic_info_bits & 1 != 0 {
             // b_default_object_priority
             basic.object_priority = if reader.get()? {
                 1.0
@@ -2495,6 +2495,64 @@ mod tests {
         assert_eq!(object_gains(&again), object_gains(&ObjectAudioMetadataPayload::read(&data)?));
         let used: Vec<_> = again.object_element.as_ref().unwrap().object_data.iter().map(|v| v.as_ptr()).collect();
         assert!(used.iter().all(|p| lists.contains(p)), "the lists given back were read into");
+        Ok(())
+    }
+
+    /// ETSI TS 103 420 clause 5.5.4.5: `obj_basic_info_bits` carries
+    /// `b_object_gain_specified` in bit 1 (`0b10`) and `b_object_priority_specified`
+    /// in bit 0 (`0b01`). Partial updates (`status_idx == 3`) with `bits == 2` or `1`
+    /// must read only the indicated field without desynchronising subsequent blocks.
+    #[test]
+    fn partial_basic_info_bits_map_gain_to_bit1_and_priority_to_bit0() -> Result<()> {
+        let mut el = Bits::default();
+        el.push(2, 0); // sample_offset_code
+        el.push(3, 2); // 3 blocks
+        for _ in 0..3 {
+            el.push(6, 0); // block_offset_factor_bits
+            el.push(2, 0); // ramp_duration_code
+        }
+        el.push(1, 1); // b_reserved_data_not_present
+        // Block 0 (full): gain = 0 dB, default priority = 1.0, full render info
+        el.push(1, 0); // b_object_not_active
+        el.push(2, 0); // object_gain_idx = 0 (0 dB)
+        el.push(1, 1); // b_default_object_priority = 1 (1.0)
+        el.push(6, 31); // pos3D_X_bits
+        el.push(6, 0); // pos3D_Y_bits
+        el.push(1, 1); // pos3D_Z_sign_bits
+        el.push(4, 0); // pos3D_Z_bits
+        el.push(1, 0); // b_object_distance_specified
+        el.push(3, 0); // zone_constraints_idx
+        el.push(1, 1); // b_enable_elevation
+        el.push(2, 0); // object_size_idx
+        el.push(1, 0); // b_object_use_screen_ref
+        el.push(1, 0); // b_object_snap
+        el.push(1, 0); // b_additional_table_data_exists
+        // Block 1 (partial): status_idx = 3, bits = 0b10 (gain only: code 12 => +3 dB)
+        el.push(1, 0); // b_object_not_active
+        el.push(2, 3); // object_basic_info_status_idx = 3 (partial)
+        el.push(2, 0b10); // bit 1 = gain specified, bit 0 = priority omitted
+        el.push(2, 2); // object_gain_idx = 2 (6-bit code follows)
+        el.push(6, 12); // 15 - 12 = +3 dB
+        el.push(2, 2); // object_render_info_status_idx: reuse
+        el.push(1, 0); // b_additional_table_data_exists
+        // Block 2 (partial): status_idx = 3, bits = 0b01 (priority only: 16/32 = 0.5)
+        el.push(1, 0); // b_object_not_active
+        el.push(2, 3); // object_basic_info_status_idx = 3 (partial)
+        el.push(2, 0b01); // bit 1 = gain omitted, bit 0 = priority specified
+        el.push(1, 0); // b_default_object_priority = 0 (5-bit priority follows)
+        el.push(5, 16); // 16 / 32 = 0.5
+        el.push(2, 2); // object_render_info_status_idx: reuse
+        el.push(1, 0); // b_additional_table_data_exists
+
+        let payload = ObjectAudioMetadataPayload::read(&payload_of(1, false, &[(1, 0, el)]))?;
+        let blocks = &payload.object_element.as_ref().unwrap().object_data[0];
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].object_basic_info.object_gain, 0);
+        assert_eq!(blocks[0].object_basic_info.object_priority, 1.0);
+        assert_eq!(blocks[1].object_basic_info.object_gain, 3);
+        assert_eq!(blocks[1].object_basic_info.object_priority, 1.0);
+        assert_eq!(blocks[2].object_basic_info.object_gain, 3);
+        assert!((blocks[2].object_basic_info.object_priority - 0.5).abs() < 1e-9);
         Ok(())
     }
 

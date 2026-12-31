@@ -31,46 +31,128 @@ pub const RESTART_GAP_HISTORY: usize = 4;
 pub struct Parser {
     pub(crate) state: ParserState,
     resyncing: bool,
+    residuals: ResidualPolicy,
+}
+
+/// Playback exceptions, separate from the public conformance state. Keep
+/// repeated outliers from producing a warning per sample in a player.
+#[derive(Default)]
+pub(crate) struct ResidualPolicy {
+    enabled: bool,
+    reported: bool,
+}
+
+impl ResidualPolicy {
+    pub(crate) fn permits(&self, state: &ParserState) -> bool {
+        self.enabled
+            && state.fail_level == log::Level::Error
+            && state.format_sync == crate::structs::sync::MAJOR_SYNC_FBA
+            && state.substreams == Some(1)
+            && state.substream_index == 0
+            && {
+                let r = &state.substream_state[0].restart;
+                r.restart_sync_word == 0x31ea
+                    && r.min_chan == 0
+                    && r.max_chan <= 1
+                    && r.max_matrix_chan <= 1
+            }
+    }
+
+    pub(crate) fn report(&mut self, state: &ParserState) -> bool {
+        self.reported = true;
+        state.diagnostic_mode == DiagnosticMode::Collect
+    }
 }
 
 impl Parser {
+    /// Allow a single extra residual bit and a zero tap encoded with
+    /// zero precision in single-substream mono or stereo TrueHD. Off by
+    /// default. Strict validation takes precedence. Set this on the paired
+    /// decoder too. The setting survives resynchronisation.
+    pub fn set_tolerant_residuals(&mut self, enabled: bool) {
+        self.residuals = ResidualPolicy {
+            enabled,
+            reported: false,
+        };
+    }
+
+    /// Whether this parser has encountered a playback exception since
+    /// the last call to [`set_tolerant_residuals`](Self::set_tolerant_residuals).
+    pub fn used_tolerant_residuals(&self) -> bool {
+        self.residuals.reported
+    }
+
     /// Parses an audio frame into a structured access unit.
     ///
     /// Returns an [`AccessUnit`] containing parsed metadata, audio blocks,
     /// and timing information. Handles both major sync frames (with stream
     /// configuration) and continuation frames (audio data only).
     pub fn parse(&mut self, frame: &Frame) -> Result<AccessUnit> {
-        self.parse_inner(frame).0
+        let mut access_unit = AccessUnit::default();
+
+        self.parse_into(frame, &mut access_unit)?;
+        Ok(access_unit)
     }
 
     /// [`Self::parse`] of a unit [`Extractor::next_into`](crate::process::extract::Extractor::next_into) gave.
     pub fn parse_unit(&mut self, unit: &crate::process::extract::Unit) -> Result<AccessUnit> {
-        self.parse_bytes(&unit.data, unit.index, unit.offset).0
+        let mut access_unit = AccessUnit::default();
+        self.parse_bytes_into(&unit.data, unit.index, unit.offset, &mut access_unit)
+            .0?;
+        Ok(access_unit)
     }
 
-    fn parse_inner(&mut self, frame: &Frame) -> (Result<AccessUnit>, Option<u64>) {
-        self.parse_bytes(frame.as_ref(), frame.index, frame.offset)
+    /// Parses a frame into an access unit that is already there.
+    ///
+    /// As [`parse`](Self::parse), which builds a new [`AccessUnit`] for every
+    /// frame and allocates the blocks of each of its substreams and the sample
+    /// rows of each block. Here the access unit `access_unit` holds is written
+    /// over and its allocations are reused, so one [`AccessUnit`], which
+    /// [`Default`] gives, serves a whole stream.
+    ///
+    /// Where parsing fails, `access_unit` is left as [`Default`] gives it.
+    pub fn parse_into(&mut self, frame: &Frame, access_unit: &mut AccessUnit) -> Result<()> {
+        self.parse_inner(frame, access_unit).0
     }
 
-    fn parse_bytes(&mut self, data: &[u8], index: u64, offset: u64) -> (Result<AccessUnit>, Option<u64>) {
+    fn parse_inner(
+        &mut self,
+        frame: &Frame,
+        access_unit: &mut AccessUnit,
+    ) -> (Result<()>, Option<u64>) {
+        self.parse_bytes_into(frame.as_ref(), frame.index, frame.offset, access_unit)
+    }
+
+    fn parse_bytes_into(
+        &mut self,
+        data: &[u8],
+        index: u64,
+        offset: u64,
+        access_unit: &mut AccessUnit,
+    ) -> (Result<()>, Option<u64>) {
         self.state.perf = ParserPerfStats::default();
         self.state.au_index = index;
         self.state.au_offset = offset;
 
         // Refused before reading, since reading the header moves the timing state.
         if !self.state.has_parsed_au && data.get(4..6) != Some(&[0xF8, 0x72]) {
+            *access_unit = AccessUnit::default();
             return (Err(anyhow!(AccessUnitError::MissingInitialSync)), Some(32));
         }
 
         let reader = &mut BsIoSliceReader::from_slice(data);
-        let access_unit = AccessUnit::read(&mut self.state, reader);
+        let read = access_unit.read_into(&mut self.state, reader, &mut self.residuals);
 
-        let bit_offset = match access_unit {
-            Ok(_) => None,
-            Err(_) => bit_position(reader),
+        let bit_offset = match read {
+            Ok(()) => None,
+            Err(_) => {
+                // What it holds is part this frame and part the one before.
+                *access_unit = AccessUnit::default();
+                bit_position(reader)
+            }
         };
 
-        (access_unit, bit_offset)
+        (read, bit_offset)
     }
 
     /// Parses a frame, recording what fails instead of returning it.
@@ -94,8 +176,10 @@ impl Parser {
 
         let recorded = self.state.diagnostics.len();
 
-        match self.parse_inner(frame) {
-            (Ok(access_unit), _) => {
+        let mut access_unit = AccessUnit::default();
+
+        match self.parse_inner(frame, &mut access_unit) {
+            (Ok(()), _) => {
                 self.resyncing = false;
 
                 Some(access_unit)
@@ -344,14 +428,17 @@ impl Parser {
     /// buffers and `SPARE_BLOCKS` block lists kept; the rest is dropped).
     pub fn recycle(&mut self, mut au: AccessUnit) {
         let state = &mut self.state;
+        let max_per_kind = MAX_SEGMENT_BLOCKS * MAX_PRESENTATIONS;
         for segment in au.substream_segment.iter_mut() {
             let mut blocks = std::mem::take(&mut segment.block);
-            for b in blocks.drain(..) {
-                for mut rows in [b.block_data, b.bypassed_lsb] {
-                    if state.spare_rows.len() < SPARE_ROWS && rows.capacity() > 0 {
-                        rows.clear();
-                        state.spare_rows.push(rows);
-                    }
+            for mut b in blocks.drain(..) {
+                if state.spare_rows.len() < max_per_kind && b.block_data.capacity() > 0 {
+                    b.block_data.clear();
+                    state.spare_rows.push(b.block_data);
+                }
+                if state.spare_bypassed.len() < max_per_kind && b.bypassed_lsb.capacity() > 0 {
+                    b.bypassed_lsb.clear();
+                    state.spare_bypassed.push(b.bypassed_lsb);
                 }
             }
             if state.spare_blocks.len() < SPARE_BLOCKS && blocks.capacity() > 0 {
@@ -647,6 +734,7 @@ pub struct ParserState {
     /// Buffers of access units handed back (`Parser::recycle`): blocks' rows
     /// and segments' block lists, empty, for the next units' to take.
     pub spare_rows: Vec<Vec<[i32; 16]>>,
+    pub spare_bypassed: Vec<Vec<[u8; 16]>>,
     pub spare_blocks: Vec<Vec<Block>>,
     /// Checks that fired without ending their access unit, over the parser's life.
     pub nonfatal_checks: u64,
@@ -754,6 +842,7 @@ impl Default for ParserState {
             has_substream_info_changed: false,
             branches: Vec::new(),
             spare_rows: Vec::new(),
+            spare_bypassed: Vec::new(),
             spare_blocks: Vec::new(),
             nonfatal_checks: 0,
             extra_data_parity_failures: 0,
@@ -859,7 +948,11 @@ impl ParserState {
     pub fn reset_for_next_major_sync(&mut self) {
         let diagnostics = std::mem::take(&mut self.diagnostics);
         let branches = std::mem::take(&mut self.branches);
-        let (spare_rows, spare_blocks) = (std::mem::take(&mut self.spare_rows), std::mem::take(&mut self.spare_blocks));
+        let (spare_rows, spare_bypassed, spare_blocks) = (
+            std::mem::take(&mut self.spare_rows),
+            std::mem::take(&mut self.spare_bypassed),
+            std::mem::take(&mut self.spare_blocks),
+        );
         let mut fifo_depth = std::mem::take(&mut self.fifo_depth);
         fifo_depth.restart();
 
@@ -877,6 +970,7 @@ impl ParserState {
             required_presentations: self.required_presentations,
             branches,
             spare_rows,
+            spare_bypassed,
             spare_blocks,
             nonfatal_checks: self.nonfatal_checks,
             extra_data_parity_failures: self.extra_data_parity_failures,
@@ -994,20 +1088,149 @@ mod tests {
         let mut parser = Parser::default();
         let mut au = AccessUnit::default();
         for segment in au.substream_segment.iter_mut() {
-            segment.block = (0..blocks).map(|_| Block { block_data: vec![[1; 16]; 8], bypassed_lsb: vec![[2; 16]; 8], ..Block::default() }).collect();
+            segment.block = (0..blocks)
+                .map(|_| Block {
+                    block_data: vec![[1; 16]; 8],
+                    bypassed_lsb: vec![[2u8; 16]; 8],
+                    ..Block::default()
+                })
+                .collect();
         }
         parser.recycle(au);
-        assert_eq!(parser.state.spare_rows.len(), 2 * blocks * MAX_PRESENTATIONS, "rows buffers kept");
-        assert_eq!(parser.state.spare_blocks.len(), MAX_PRESENTATIONS, "block lists kept");
-        assert!(parser.state.spare_rows.iter().all(|r| r.is_empty() && r.capacity() >= 8));
-        assert!(parser.state.spare_blocks.iter().all(|b| b.is_empty() && b.capacity() >= blocks));
+        assert_eq!(
+            parser.state.spare_rows.len(),
+            blocks * MAX_PRESENTATIONS,
+            "rows buffers kept"
+        );
+        assert_eq!(
+            parser.state.spare_bypassed.len(),
+            blocks * MAX_PRESENTATIONS,
+            "bypassed buffers kept"
+        );
+        assert_eq!(
+            parser.state.spare_blocks.len(),
+            MAX_PRESENTATIONS,
+            "block lists kept"
+        );
+        assert!(
+            parser
+                .state
+                .spare_rows
+                .iter()
+                .all(|r| r.is_empty() && r.capacity() >= 8)
+        );
+        assert!(
+            parser
+                .state
+                .spare_bypassed
+                .iter()
+                .all(|r| r.is_empty() && r.capacity() >= 8)
+        );
+        assert!(
+            parser
+                .state
+                .spare_blocks
+                .iter()
+                .all(|b| b.is_empty() && b.capacity() >= blocks)
+        );
         // kept across a reset too
         parser.reset_for_next_major_sync();
-        assert_eq!(parser.state.spare_rows.len(), 2 * blocks * MAX_PRESENTATIONS);
+        assert_eq!(parser.state.spare_rows.len(), blocks * MAX_PRESENTATIONS);
+        assert_eq!(parser.state.spare_bypassed.len(), blocks * MAX_PRESENTATIONS);
     }
 
-    /// The branch list has no end to be read at in a decoder that runs for as long as
-    /// something is playing, so it must be possible to empty it.
+    fn mono_parser() -> Parser {
+        let mut parser = Parser::default();
+        parser.state.format_sync = crate::structs::sync::MAJOR_SYNC_FBA;
+        parser.state.substreams = Some(1);
+        let r = &mut parser.state.substream_state[0].restart;
+        r.restart_sync_word = 0x31ea;
+        r.block_index = 1;
+        r.max_lsbs = 25;
+        r.huff_lsbs[0] = 25;
+        parser
+    }
+
+    #[test]
+    fn extra_bit_preserves_both_limits_and_the_diagnostics() {
+        use crate::structs::block::Block;
+        use crate::utils::bitstream_io::BsIoSliceReader;
+        use crate::utils::diagnostic::DiagnosticMode;
+
+        for (byte, expected) in [(0, -(1 << 24)), (255, (1 << 24) - 1)] {
+            let mut parser = mono_parser();
+            let mut data = [byte; 26];
+            data[0] &= 0x7f; // No header, then eight 25-bit residuals.
+            let read = |parser: &mut Parser| {
+                let mut reader = BsIoSliceReader::from_slice(&data);
+                let mut block = Block::default();
+                block.read_into(&mut parser.state, &mut reader, &mut parser.residuals)?;
+                assert_eq!(reader.position()?, 201);
+                Ok::<_, anyhow::Error>(block)
+            };
+            assert!(read(&mut parser).is_err());
+            parser.set_tolerant_residuals(true);
+            parser.set_diagnostic_mode(DiagnosticMode::Collect);
+            let block = read(&mut parser).unwrap();
+            assert!(block.block_data.iter().all(|row| row[0] == expected));
+            assert!(parser.used_tolerant_residuals());
+            assert_eq!(parser.take_diagnostics().len(), 8);
+            for offset in [-1, 1] {
+                if (offset > 0) == (expected > 0) {
+                    parser.state.substream_state[0].restart.huff_offset[0] = offset;
+                    assert!(read(&mut parser).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extra_width_requires_an_uncoded_unshifted_channel() {
+        use crate::structs::channel::ChannelParams;
+        use crate::utils::bitstream_io::BsIoSliceReader;
+        let mut parser = mono_parser();
+        parser.set_tolerant_residuals(true);
+        let read = |parser: &mut Parser, code: u8, width: u8| {
+            // No updates to filters or offset, two code bits, five width bits.
+            let data = [(code << 3) | (width >> 2), width << 6];
+            let mut reader = BsIoSliceReader::from_slice(&data);
+            ChannelParams::read_with_policy(
+                &mut parser.state,
+                &mut reader,
+                0,
+                &mut parser.residuals,
+            )
+        };
+        assert_eq!(read(&mut parser, 0, 25).unwrap().huff_lsbs, 25);
+        assert!(read(&mut parser, 1, 25).is_err());
+        assert!(read(&mut parser, 0, 26).is_err());
+        parser.state.substream_state[0].restart.quantiser_step_size[0] = 1;
+        assert!(read(&mut parser, 0, 25).is_err());
+        parser.state.substream_state[0].restart.quantiser_step_size[0] = 0;
+        parser.state.substream_state[0].restart.max_lsbs = 24;
+        assert!(read(&mut parser, 0, 25).is_err());
+    }
+
+    #[test]
+    fn playback_exceptions_are_opt_in_and_limited_to_mono_or_stereo() {
+        let mut p = mono_parser();
+        assert!(!p.residuals.permits(&p.state));
+        p.set_tolerant_residuals(true);
+        assert!(p.residuals.permits(&p.state));
+        p.set_fail_level(Level::Warn);
+        assert!(!p.residuals.permits(&p.state));
+        p.set_fail_level(Level::Error);
+        p.state.substreams = Some(2);
+        assert!(!p.residuals.permits(&p.state));
+        p.state.substreams = Some(1);
+        p.state.substream_state[0].restart.max_matrix_chan = 5;
+        assert!(!p.residuals.permits(&p.state));
+        p.state.substream_state[0].restart.max_matrix_chan = 1;
+        p.state.format_sync = crate::structs::sync::MAJOR_SYNC_FBB;
+        assert!(!p.residuals.permits(&p.state));
+        p.reset_for_next_major_sync();
+        assert!(p.residuals.enabled);
+    }
     /// Past a rejected branch the stream starts its `hires_output_timing` field again from
     /// the preamble. The reader must take that preamble as one, not as data bits of the field
     /// it was part way through, and go on to decode the new field.
