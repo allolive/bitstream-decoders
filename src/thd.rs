@@ -101,6 +101,8 @@ pub struct Decoding {
     /// Latest TrueHD bitstream DRC gains in dB (`line` and `heavy`/RF), updated per access unit.
     drc_line_db: f32,
     drc_rf_db: f32,
+    /// True once DRC gains have been seeded from a major sync after start or restart.
+    drc_initialized: bool,
     /// The last major sync's substreams (4: an object presentation), and the object metadata
     /// payloads read.
     pub substreams: usize,
@@ -129,6 +131,7 @@ impl Default for Decoding {
             dialnorm: None,
             drc_line_db: 0.0,
             drc_rf_db: 0.0,
+            drc_initialized: false,
             substreams: 0,
             payloads: 0,
             presentation: 0,
@@ -164,6 +167,7 @@ impl Decoding {
         self.parser.clear_branches();
         self.drc_line_db = 0.0;
         self.drc_rf_db = 0.0;
+        self.drc_initialized = false;
     }
 
     /// From the next major sync, `want` (now, after a restart: that is the next unit found).
@@ -179,6 +183,7 @@ impl Decoding {
         self.decoder.reset_for_next_major_sync();
         self.drc_line_db = 0.0;
         self.drc_rf_db = 0.0;
+        self.drc_initialized = false;
         self.configure();
     }
 
@@ -264,18 +269,17 @@ impl Decoding {
         }
         // Extract latest TrueHD line & heavy (RF) DRC gain updates from the decoded substream.
         // Scale factors per MLP/TrueHD spec (matching truehd::structs::channel):
-        //   line:  2^(drc_gain_update / 64)       -> step = 20*log10(2)/64 ≈ 0.09407 dB
-        //   heavy: 2^(heavy_drc_gain_update / 32) -> step = 20*log10(2)/32 ≈ 0.18814 dB
-        // Extract latest TrueHD line & heavy (RF) DRC gain updates from the decoded substream.
-        // Scale factors per MLP/TrueHD spec (matching truehd::structs::channel):
         //   line startup:  2^(drc_start_up_gain / 16)       -> step = 20*log10(2)/16
         //   heavy startup: 2^(heavy_drc_start_up_gain / 4)  -> step = 20*log10(2)/4
         //   line update:   2^(drc_gain_update / 64)         -> step = 20*log10(2)/64
         //   heavy update:  2^(heavy_drc_gain_update / 32)   -> step = 20*log10(2)/32
         const DB_PER_OCTAVE: f32 = 6.020_599_9;
-        if let Some(cm) = a.major_sync_info.as_ref().and_then(|m| m.channel_meaning.fba()) {
+        if !self.drc_initialized
+            && let Some(cm) = a.major_sync_info.as_ref().and_then(|m| m.channel_meaning.fba())
+        {
             self.drc_line_db = (cm.drc_start_up_gain as f32 * (DB_PER_OCTAVE / 16.0)).clamp(-24.0, 12.0);
             self.drc_rf_db = (cm.heavy_drc_start_up_gain as f32 * (DB_PER_OCTAVE / 4.0)).clamp(-24.0, 12.0);
+            self.drc_initialized = true;
         }
         let idx = p.min(a.substream_directory.len().saturating_sub(1));
         let sd = &a.substream_directory[idx];
@@ -381,5 +385,46 @@ mod tests {
         let mut d = Decoding::default();
         assert!(run(&mut d, &u).contains(&Step::Failed));
         assert!(d.parser.branches().is_empty(), "{} branches kept", d.parser.branches().len());
+    }
+
+    /// Bug 2 regression test: subsequent major syncs must NOT overwrite running `drc_line_db` /
+    /// `drc_rf_db` back to start-up gain; only `restart()` / `restart_decoder()` re-arms startup.
+    #[test]
+    fn truehd_drc_survives_subsequent_major_sync() {
+        let one = units(&data("fba_2ch.mlp"));
+        let mut d = Decoding::default();
+        // Decode first copy (which starts with a major sync) so `drc_initialized` becomes true.
+        for u in &one {
+            d.push_bytes(u);
+            while !matches!(d.next(false), Step::More) {}
+        }
+        assert!(d.drc_initialized);
+        // Simulate a running DRC gain update that differs from the major sync's startup gain.
+        d.drc_line_db = -7.5;
+        d.drc_rf_db = -11.25;
+        // Feed another major sync unit (start of second copy): running gains must not be clobbered
+        // back to startup gain (0.0 dB in this fixture).
+        d.push_bytes(&one[0]);
+        assert!(matches!(d.next(false), Step::Decoded(_)));
+        assert!((d.drc_db(1) - (-7.5)).abs() < 1e-4, "major sync clobbered line DRC: {}", d.drc_db(1));
+        assert!((d.drc_db(2) - (-11.25)).abs() < 1e-4, "major sync clobbered RF DRC: {}", d.drc_db(2));
+        // After restart(), startup seeding is re-armed.
+        d.restart();
+        assert!(!d.drc_initialized);
+        assert_eq!(d.drc_db(1), 0.0);
+        assert_eq!(d.drc_db(2), 0.0);
+        assert_eq!(d.drc_db(0), 0.0);
+        assert_eq!(d.drc_db(99), 0.0);
+        // Also cover dialnorm_gain_db, samples_per_75ms, ask(Want::Objects/Looking), output/oamd.
+        assert_eq!(dialnorm_gain_db(0), 0.0);
+        assert!((dialnorm_gain_db(27) - (-4.0)).abs() < 1e-4);
+        assert_eq!(dialnorm_gain_db(40), 0.0);
+        assert_eq!(samples_per_75ms(48_000), 3600);
+        d.ask(Want::Objects);
+        d.ask(Want::Looking);
+        d.push_bytes(&one[0]);
+        assert!(matches!(d.next(true), Step::Decoded(_)));
+        assert!(d.output().is_some());
+        assert!(d.oamd().is_empty());
     }
 }

@@ -28,6 +28,9 @@ pub struct Header {
     pub dialnorm: u8,
     /// Heavy compression gain word (`compr`, ETSI TS 102 366 §4.4.2.9), if present.
     pub compr: Option<u8>,
+    /// Line-mode dynamic range control gain word (`dynrng` from audio block 0,
+    /// ETSI TS 102 366 §4.4.3.7 / §7.7.1.1), if present.
+    pub dynrng: Option<u8>,
     pub chanmap: Option<u16>,
     /// `flag_ec3_extension_type_a` and `complexity_index_type_a` from addbsi.
     pub extension_a: Option<u8>,
@@ -53,6 +56,14 @@ impl Header {
         let shift = ((c as i8) >> 4) as i32;
         let mant = (0x10 | (c & 0x0f)) as f32 / 16.0;
         (20.0 * mant.log10() + shift as f32 * 6.020_599_9).clamp(-24.0, 12.0)
+    }
+
+    /// Converts an 8-bit AC-3 / E-AC-3 `dynrng` word (ETSI TS 102 366 §7.7.1.1) to gain in dB:
+    /// top 3 bits = signed 6.02 dB shift (`-4..+3`), bottom 5 bits = linear mantissa `1.0..1.96875`.
+    pub fn dynrng_gain_db(d: u8) -> f32 {
+        let shift = ((d as i8) >> 5) as i32;
+        let mant = (0x20 | (d & 0x1f)) as f32 / 32.0;
+        (20.0 * mant.log10() + shift as f32 * 6.020_599_9).clamp(-24.0, 24.0)
     }
 
     /// A frame's length from its first six bytes (sync, then the E-AC-3 frame
@@ -101,6 +112,7 @@ impl Header {
             bsid,
             dialnorm: 0,
             compr: None,
+            dynrng: None,
             chanmap: None,
             extension_a: None,
         };
@@ -162,8 +174,10 @@ impl Header {
                 }
             }
             b = Bits::at(frame, end, frame.len() * 8);
-            let _ = b;
         }
+        // Best-effort parse of `audfrm` + `audblk(0)` for Line-mode `dynrng`
+        // (truncated header-only slices in unit tests still succeed with `dynrng: None`).
+        h.dynrng = parse_eac3_audblk0_dynrng(&mut b, &h, numblkscod).ok().flatten();
         Ok(h)
     }
 
@@ -192,6 +206,7 @@ impl Header {
         let lfeon = b.bit()?;
         let dialnorm = b.get(5)? as u8;
         let compr = if b.bit()? { Some(b.get(8)? as u8) } else { None };
+        let dynrng = parse_ac3_audblk0_dynrng(&mut b, acmod).ok().flatten();
         Ok(Header {
             strmtyp: 0,
             substreamid: 0,
@@ -203,10 +218,188 @@ impl Header {
             bsid,
             dialnorm,
             compr,
+            dynrng,
             chanmap: None,
             extension_a: None,
         })
     }
+}
+
+/// Skips the remainder of AC-3 `bsi` after `compr` and reads `dynrng` from `audblk(0)`
+/// (ETSI TS 102 366 §4.3.2 & §4.3.3).
+fn parse_ac3_audblk0_dynrng(b: &mut Bits, acmod: u8) -> Result<Option<u8>> {
+    if b.bit()? {
+        b.skip(8)?; // langcod
+    }
+    if b.bit()? {
+        b.skip(7)?; // mixlevel(5) + roomtyp(2)
+    }
+    if acmod == 0 {
+        b.skip(5)?; // dialnorm2
+        if b.bit()? {
+            b.skip(8)?; // compr2
+        }
+        if b.bit()? {
+            b.skip(8)?; // langcod2
+        }
+        if b.bit()? {
+            b.skip(7)?; // mixlevel2(5) + roomtyp2(2)
+        }
+    }
+    b.skip(2)?; // copyrightb + origbs
+    if b.bit()? {
+        b.skip(14)?; // timecod1 / xbsi1
+    }
+    if b.bit()? {
+        b.skip(14)?; // timecod2 / xbsi2
+    }
+    if b.bit()? {
+        let addbsil = b.get(6)? as usize + 1;
+        b.skip(addbsil * 8)?;
+    }
+    let nfchans = [2usize, 1, 2, 3, 3, 4, 4, 5][acmod as usize];
+    b.skip(nfchans)?; // blksw
+    b.skip(nfchans)?; // dithflag
+    Ok(if b.bit()? { Some(b.get(8)? as u8) } else { None })
+}
+
+/// Skips E-AC-3 `audfrm` and the start of `audblk(0)` to read `dynrng`
+/// (ETSI TS 102 366 Annex E §E.1.2.2 & §E.1.2.3).
+fn parse_eac3_audblk0_dynrng(b: &mut Bits, h: &Header, numblkscod: u32) -> Result<Option<u8>> {
+    let nfchans = [2usize, 1, 2, 3, 3, 4, 4, 5][h.acmod as usize];
+    let blocks = h.blocks;
+    let (expstre, ahte) = if numblkscod == 3 { (b.bit()?, b.bit()?) } else { (true, false) };
+    let snroffststr = b.get(2)?;
+    let transproce = b.bit()?;
+    let blkswe = b.bit()?;
+    let dithflage = b.bit()?;
+    let _bamode = b.bit()?;
+    let _frmfgaincode = b.bit()?;
+    let _dbaflde = b.bit()?;
+    let _skipflde = b.bit()?;
+    let spxattene = b.bit()?;
+
+    let mut cplinu = [false; 6];
+    let mut cpl_no_restream = true;
+    if h.acmod > 1 {
+        cplinu[0] = b.bit()?;
+        for blk in 1..blocks {
+            if b.bit()? {
+                cpl_no_restream = false;
+                cplinu[blk] = b.bit()?;
+            } else {
+                cplinu[blk] = cplinu[blk - 1];
+            }
+        }
+    }
+
+    // Track per-channel exponent-strategy reuse counts (needed when `ahte` is set:
+    // AHT is only signalled for channels whose 6 blocks use D15/D25/D45 on blk 0 and REUSE on blks 1..5,
+    // and for the coupling channel only when `cplstre` is never re-sent in blks 1..5).
+    let mut cpl_aht_cand = false;
+    let mut ch_aht_cand = [false; 5];
+    if expstre {
+        let mut cpl_reuse = 0usize;
+        let mut ch_reuse = [0usize; 5];
+        for (blk, &has_cpl) in cplinu.iter().enumerate().take(blocks) {
+            if has_cpl {
+                let s = b.get(2)?;
+                if blk > 0 && s == 0 {
+                    cpl_reuse += 1;
+                }
+            }
+            for ch in 0..nfchans {
+                let s = b.get(2)?;
+                if blk > 0 && s == 0 {
+                    ch_reuse[ch] += 1;
+                }
+            }
+        }
+        cpl_aht_cand = cpl_no_restream && cplinu[..blocks].iter().all(|&c| c) && cpl_reuse == 5;
+        for ch in 0..nfchans {
+            ch_aht_cand[ch] = ch_reuse[ch] == 5;
+        }
+    } else {
+        // `numblkscod == 3` with 5-bit frame exponent strategy (ETSI TS 102 366 Table E.2.14 /
+        // FFmpeg `ff_eac3_frm_expstr`): only code 0 is `[D15, REUSE, REUSE, REUSE, REUSE, REUSE]`.
+        if h.acmod > 1 && cplinu[..blocks].iter().any(|&c| c) {
+            let code = b.get(5)?;
+            cpl_aht_cand = cpl_no_restream && cplinu[..blocks].iter().all(|&c| c) && code == 0;
+        }
+        for ch in 0..nfchans {
+            let code = b.get(5)?;
+            ch_aht_cand[ch] = code == 0;
+        }
+    }
+
+    let mut lfe_aht_cand = false;
+    if h.lfeon {
+        let mut lfe_reuse = 0usize;
+        for blk in 0..blocks {
+            if !b.bit()? && blk > 0 {
+                lfe_reuse += 1;
+            }
+        }
+        lfe_aht_cand = blocks == 6 && lfe_reuse == 5;
+    }
+
+    if h.strmtyp == 0 {
+        let convexpstre = numblkscod == 3 || b.bit()?;
+        if convexpstre {
+            for _ in 0..nfchans {
+                b.skip(5)?;
+            }
+        }
+    }
+
+    if ahte {
+        if cpl_aht_cand {
+            b.skip(1)?; // cplahtinu
+        }
+        for &cand in &ch_aht_cand[..nfchans] {
+            if cand {
+                b.skip(1)?; // chahtinu
+            }
+        }
+        if lfe_aht_cand {
+            b.skip(1)?; // lfeahtinu
+        }
+    }
+
+    if snroffststr == 0 {
+        b.skip(10)?; // frmcsnroffst(6) + frmfsnroffst(4)
+    }
+    if transproce {
+        for _ in 0..nfchans {
+            if b.bit()? {
+                b.skip(18)?; // transprocloc(10) + transproclen(8)
+            }
+        }
+    }
+    if spxattene {
+        for _ in 0..nfchans {
+            if b.bit()? {
+                b.skip(5)?; // spxattencod
+            }
+        }
+    }
+    if numblkscod != 0 && b.bit()? {
+        // blkstrtinfo: (blocks - 1) * (4 + ceil(log2(frmsiz + 1))) bits,
+        // where frmsiz = bytes/2 - 1 (ETSI TS 102 366 §E.1.3.1.25).
+        let frmsiz_words = (h.bytes / 2).max(1);
+        let frmsiz_bits = (usize::BITS - (frmsiz_words - 1).leading_zeros()) as usize;
+        let nblkstrtbits = (blocks - 1) * (4 + frmsiz_bits);
+        b.skip(nblkstrtbits)?;
+    }
+
+    // Start of audblk(0): blksw, dithflag, dynrnge/dynrng.
+    if blkswe {
+        b.skip(nfchans)?;
+    }
+    if dithflage {
+        b.skip(nfchans)?;
+    }
+    Ok(if b.bit()? { Some(b.get(8)? as u8) } else { None })
 }
 
 /// An AC-3 syncframe's length (TS 102 366 table 4.13), from its sample rate
@@ -959,5 +1152,145 @@ mod tests {
         assert!(fr.spare.iter().all(Option::is_some));
         fr.reset();
         assert_eq!(fr.bad, 0);
+    }
+
+    #[test]
+    fn eac3_audblk0_dynrng_parses_aht_code0_vs_code1_and_cpl_restream() {
+        // Build minimal 6-block E-AC-3 (acmod=2 stereo, lfeon=false, numblkscod=3) frames with
+        // `expstre=0, ahte=1` and check that `dynrng` is read at the exact right bit offset:
+        //   - code=0 (AHT candidate) has 1 extra `chahtinu` bit per channel
+        //   - code=1 (not AHT candidate) has 0 `chahtinu` bits
+        //   - `cplstre` re-sent in a later block rules out `cplahtinu` even when cpl code=0
+        let build = |cpl_restream: bool, ch_code: u64, dynrng: u8| -> Vec<u8> {
+            eac3(Fields { acmod: 2, lfeon: 0, ..PLAIN }, |w| {
+                // rest of bsi after dialnorm: compre=0, mixmdate=0, infomdate=0, addbsie=0
+                w.put(1, 0); // compre
+                w.put(1, 0); // mixmdate
+                w.put(1, 0); // infomdate
+                w.put(1, 0); // addbsie
+                // audfrm: expstre=0, ahte=1, snroffststr=1 (no frm snroffst),
+                // transproce=0, blkswe=0, dithflage=0, bamode=0, frmfgaincode=0, dbaflde=0, skipflde=0, spxattene=0
+                w.put(1, 0); // expstre = 0 (5-bit frm expstr)
+                w.put(1, 1); // ahte = 1
+                w.put(2, 1); // snroffststr = 1
+                w.put(8, 0); // transproce..spxattene
+                // cplinu: blk 0 = 1, blk 1 = cplstre(cpl_restream) [+ cplinu=1 if restream], blks 2..5 = cplstre(0)
+                w.put(1, 1); // cplinu[0] = true
+                if cpl_restream {
+                    w.put(1, 1); // cplstre[1] = 1 (re-sent -> disqualifies cpl AHT)
+                    w.put(1, 1); // cplinu[1] = true
+                } else {
+                    w.put(1, 0); // cplstre[1] = 0
+                }
+                w.put(4, 0); // cplstre[2..5] = 0
+                // frmcplexpstr (5) = 0, frmchexpstr[0..2] (5 each) = ch_code
+                w.put(5, 0);
+                w.put(5, ch_code);
+                w.put(5, ch_code);
+                // convexpstr for strmtyp=0, numblkscod=3: 5 bits per channel
+                w.put(5, 0);
+                w.put(5, 0);
+                // aht flags: cplahtinu only if !cpl_restream; chahtinu per channel only if ch_code == 0
+                if !cpl_restream {
+                    w.put(1, 0); // cplahtinu
+                }
+                if ch_code == 0 {
+                    w.put(1, 0); // chahtinu[0]
+                    w.put(1, 0); // chahtinu[1]
+                }
+                // blkstrtinfoe = 0
+                w.put(1, 0);
+                // audblk(0): blkswe=0, dithflage=0 -> dynrnge=1, dynrng
+                w.put(1, 1);
+                w.put(8, dynrng as u64);
+            })
+        };
+
+        let h0 = Header::parse(&build(false, 0, 0xA5)).unwrap();
+        assert_eq!(h0.dynrng, Some(0xA5), "AHT code=0 with no cpl restream");
+
+        let h1 = Header::parse(&build(false, 1, 0x3C)).unwrap();
+        assert_eq!(h1.dynrng, Some(0x3C), "code=1 must not consume chahtinu bits");
+
+        let h2 = Header::parse(&build(true, 0, 0xE7)).unwrap();
+        assert_eq!(h2.dynrng, Some(0xE7), "cplstre re-sent in blk 1 must not consume cplahtinu");
+
+        // Verify dynrng_gain_db against ETSI TS 102 366 §7.7.1.1
+        assert!((Header::dynrng_gain_db(0x00) - 0.0).abs() < 1e-4);
+        assert!((Header::dynrng_gain_db(0x80) - (-24.0)).abs() < 0.1);
+        assert!((Header::dynrng_gain_db(0xE0) - (-6.0206)).abs() < 1e-3);
+
+        // Also cover E-AC-3 `expstre=1` + `lfeon=1` + `snroffststr=0` + `transproce=1` + `spxattene=1`
+        // + `blkstrtinfoe=1` + `blkswe=1` + `dithflage=1`.
+        let rich_eac3 = eac3(Fields { acmod: 2, lfeon: 1, ..PLAIN }, |w| {
+            w.put(4, 0); // compre, mixmdate, infomdate, addbsie
+            w.put(1, 1); // expstre = 1 (per-block 2-bit)
+            w.put(1, 1); // ahte = 1
+            w.put(2, 0); // snroffststr = 0 (10-bit frm snroffst)
+            w.put(1, 1); // transproce = 1
+            w.put(1, 1); // blkswe = 1
+            w.put(1, 1); // dithflage = 1
+            w.put(4, 0); // bamode, frmfgaincode, dbaflde, skipflde
+            w.put(1, 1); // spxattene = 1
+            // cplinu: blk 0 = 1, blks 1..5 cplstre = 0 (all true)
+            w.put(1, 1);
+            w.put(5, 0);
+            // per-block expstr: blk 0 = D15(1) for cpl + 2 ch; blks 1..5 = REUSE(0)
+            w.put(2, 1); w.put(2, 1); w.put(2, 1);
+            for _ in 1..6 { w.put(2, 0); w.put(2, 0); w.put(2, 0); }
+            // lfeexpstr: blk 0 = 1, blks 1..5 = 0 (AHT candidate)
+            w.put(1, 1); w.put(5, 0);
+            // convexpstr for 2 ch (5 bits each)
+            w.put(5, 0); w.put(5, 0);
+            // aht flags: cplahtinu + 2*chahtinu + lfeahtinu
+            w.put(4, 0);
+            // snroffststr == 0 -> 10 bits
+            w.put(10, 0);
+            // transproce: ch0=1 (18 bits), ch1=0
+            w.put(1, 1); w.put(18, 0); w.put(1, 0);
+            // spxattene: ch0=1 (5 bits), ch1=0
+            w.put(1, 1); w.put(5, 0); w.put(1, 0);
+            // blkstrtinfoe = 1 -> (6-1)*(4 + ceil(log2(32))) = 5 * 9 = 45 bits (bytes=64 -> frmsiz_words=32 -> 5 bits)
+            w.put(1, 1); w.put(45, 0);
+            // audblk(0): blksw(2) + dithflag(2) + dynrnge(1)=1 + dynrng(8)=0xB4
+            w.put(4, 0);
+            w.put(1, 1);
+            w.put(8, 0xB4);
+        });
+        let hr = Header::parse(&rich_eac3).unwrap();
+        assert_eq!(hr.dynrng, Some(0xB4), "rich E-AC-3 audfrm + audblk0 dynrng");
+
+        // Also cover legacy AC-3 `parse_ac3_audblk0_dynrng` (acmod=0 dual-mono with optional fields).
+        let mut w = Writer::default();
+        w.put(16, 0x0b77);
+        w.put(16, 0); // crc1
+        w.put(2, 0);  // fscod = 48 kHz
+        w.put(6, 0);  // frmsizecod = 32 kbps (128 bytes)
+        w.put(5, 8);  // bsid = 8 (AC-3)
+        w.put(3, 0);  // bsmod
+        w.put(3, 0);  // acmod = 0 (dual-mono, 2 ch)
+        w.put(1, 0);  // lfeon = 0
+        w.put(5, 27); // dialnorm
+        w.put(1, 1); w.put(8, 0x10); // compr
+        w.put(1, 1); w.put(8, 0);    // langcod
+        w.put(1, 1); w.put(7, 0);    // audprodi
+        // acmod == 0 second channel fields
+        w.put(5, 27);                // dialnorm2
+        w.put(1, 1); w.put(8, 0);    // compr2
+        w.put(1, 1); w.put(8, 0);    // langcod2
+        w.put(1, 1); w.put(7, 0);    // audprodi2
+        w.put(2, 0);                 // copyrightb + origbs
+        w.put(1, 1); w.put(14, 0);   // timecod1
+        w.put(1, 1); w.put(14, 0);   // timecod2
+        w.put(1, 1); w.put(6, 0); w.put(8, 0); // addbsi (1 byte)
+        // audblk(0): blksw(2) + dithflag(2) + dynrnge(1)=1 + dynrng(8)=0xC2
+        w.put(4, 0);
+        w.put(1, 1);
+        w.put(8, 0xC2);
+        w.bytes.resize(128, 0);
+        let ac3_frame = w.bytes;
+        let ha = Header::parse(&ac3_frame).unwrap();
+        assert_eq!(ha.compr, Some(0x10));
+        assert_eq!(ha.dynrng, Some(0xC2));
     }
 }
